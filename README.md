@@ -121,8 +121,8 @@ Legacy binary formats (`.doc`, `.ppt`, `.xls`) show a conversion hint.
 - PPTX grouped shapes and embedded tables show as placeholders.
 - PPTX charts and SmartArt are not extracted.
 - XLSX formulas show cached/computed values, not formula strings.
-- Large spreadsheets are capped at 500 rows by default. Use `--all` to show everything.
-- TUI enforces a 1000-line cap with `--all` for performance. Use `--plain` for full output.
+- Large spreadsheets are capped at 500 rows and 256 columns by default. Use `--all` to show everything.
+- TUI enforces a 1000-line cap on spreadsheets with `--all` (and 2000 lines on large documents) for performance. Use `--plain` for full output.
 - No decryption of password-protected files.
 - Legacy binary formats (.doc, .ppt, .xls) are not supported.
 

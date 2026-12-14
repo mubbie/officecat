@@ -7,6 +7,8 @@ from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.widgets import Footer, Header, Markdown
 
+from officecat.readers._sanitize import sanitize_inline
+
 
 class OfficeCatApp(App):
     """Interactive terminal viewer for Office files."""
@@ -22,7 +24,7 @@ class OfficeCatApp(App):
     ]
 
     def __init__(self, source: str, markdown: str) -> None:
-        self._source = source
+        self._source = sanitize_inline(source)
         self._markdown = markdown
         super().__init__()
         self.title = f"officecat — {self._source}"

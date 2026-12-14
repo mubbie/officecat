@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 import zipfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 
 import pytest
 import xlsxwriter
@@ -12,6 +12,7 @@ from docx import Document
 from pptx import Presentation
 
 from officecat.readers import convert
+from officecat.readers.csv_ import iter_markdown_lines
 from officecat.readers.xlsx import _format_cell
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -167,19 +168,186 @@ def test_pptx_fixture_slide_selection_and_notes_edge_cases(
     md_notes = convert(p)
     assert "> **Notes:** Line one\n> Line two" in md_notes
 
-    # Notes slide where notes_text_frame is None should not crash
-    fake_slide = MagicMock()
-    fake_slide._element.get.return_value = None
-    fake_slide.shapes.title = None
-    fake_slide.shapes.__iter__.return_value = iter([])
-    fake_slide.has_notes_slide = True
-    fake_slide.notes_slide.notes_text_frame = None
-    fake_prs = MagicMock()
-    fake_prs.slides = [fake_slide]
+    # Notes slide where notes placeholder has no <p:txBody> should not crash
+    no_txbody = tmp_path / "notes_no_txbody.pptx"
+    with zipfile.ZipFile(p, "r") as zin, zipfile.ZipFile(no_txbody, "w") as zout:
+        for item in zin.infolist():
+            is_notes = item.filename.startswith(
+                "ppt/notesSlides/notesSlide"
+            ) and item.filename.endswith(".xml")
+            if is_notes:
+                zout.writestr(
+                    item.filename,
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<p:notes xmlns:p="'
+                    'http://schemas.openxmlformats.org/presentationml/2006/main">'
+                    '<p:cSld><p:spTree><p:sp><p:nvSpPr>'
+                    '<p:cNvPr id="2" name="Notes"/>'
+                    '<p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
+                    "<p:spPr/></p:sp></p:spTree></p:cSld></p:notes>",
+                )
+            else:
+                zout.writestr(item, zin.read(item.filename))
+    md_none_tf = convert(no_txbody)
+    assert "## Slide 1: Demo" in md_none_tf
+    assert "> **Notes:**" not in md_none_tf
 
-    with patch("pptx.Presentation", return_value=fake_prs):
-        md_none_tf = convert(p)
-    assert "## Slide 1" in md_none_tf
+
+def test_csv_utf16_headers_skip_unclosed_quote_and_wide_cap(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # UTF-16 LE with BOM (Excel Unicode Text export)
+    u16 = tmp_path / "unicode_utf16.csv"
+    u16.write_bytes("Name,City\nAlice,東京\n".encode("utf-16"))
+    md_u16 = convert(u16)
+    assert "| Name | City |" in md_u16
+    assert "| Alice | 東京 |" in md_u16
+
+    # --headers 3 skips rows 1 and 2 instead of placing them under row 3
+    hdr3 = tmp_path / "hdr3.csv"
+    hdr3.write_text("Banner,Meta\nSub,Info\nColA,ColB\n1,2\n3,4\n", encoding="utf-8")
+    md_hdr3 = convert(hdr3, headers=3)
+    assert md_hdr3.splitlines() == [
+        "| ColA | ColB |",
+        "| --- | --- |",
+        "| 1 | 2 |",
+        "| 3 | 4 |",
+    ]
+
+    # Streaming iterator matches to_markdown with show_all
+    assert "\n".join(iter_markdown_lines(hdr3, headers=3, show_all=True)) == md_hdr3
+
+    # Wide CSV capped at 256 columns by default
+    wide = tmp_path / "wide.csv"
+    wide.write_text(
+        ",".join(f"C{i}" for i in range(300))
+        + "\n"
+        + ",".join(str(i) for i in range(300))
+        + "\n",
+        encoding="utf-8",
+    )
+    md_wide = convert(wide)
+    assert "| C0 |" in md_wide
+    assert "C255" in md_wide
+    assert "C299" not in md_wide
+    assert "Columns beyond 256 omitted (file has 300 columns)." in md_wide
+
+    # Unclosed quote exceeding csv.field_size_limit fails cleanly with exit 3
+    unclosed = tmp_path / "unclosed.csv"
+    unclosed.write_text('a,b\n"unclosed,' + ("x" * 200_000) + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        convert(unclosed)
+    assert exc.value.code == 3
+    assert "could not be parsed as CSV" in capsys.readouterr().err
+
+
+def test_xlsx_types_dates_formulas_merged_sparse_and_phonetic(
+    tmp_path: Path,
+) -> None:
+    p = tmp_path / "rich_types.xlsx"
+    wb = xlsxwriter.Workbook(str(p))
+    ws = wb.add_worksheet("Types")
+    date_fmt = wb.add_format({"num_format": "yyyy-mm-dd"})
+    dt_fmt = wb.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
+    time_fmt = wb.add_format({"num_format": "hh:mm:ss"})
+
+    ws.write_row(0, 0, ["Kind", "Value", "Extra"])
+    ws.write(1, 0, "Date")
+    ws.write_datetime(1, 1, datetime.date(2026, 12, 14), date_fmt)
+    ws.write(1, 2, "ok")
+    ws.write(2, 0, "DateTime")
+    ws.write_datetime(2, 1, datetime.datetime(2026, 12, 14, 9, 30, 0), dt_fmt)
+    ws.write(3, 0, "Time")
+    ws.write_datetime(3, 1, datetime.time(14, 45, 30), time_fmt)
+    ws.write(4, 0, "BoolT")
+    ws.write_boolean(4, 1, True)
+    ws.write(5, 0, "BoolF")
+    ws.write_boolean(5, 1, False)
+    ws.write(6, 0, "Formula")
+    ws.write_formula(6, 1, "=1+2", None, 3)
+    ws.write(7, 0, "Error")
+    ws.write_formula(7, 1, "=1/0", None, "#DIV/0!")
+    ws.merge_range("A9:C9", "Merged Banner")
+    wb.add_worksheet("Empty")
+    wb.close()
+
+    md = convert(p)
+    assert "| Date | 2026-12-14 | ok |" in md
+    assert "| DateTime | 2026-12-14T09:30:00 |  |" in md
+    assert "| Time | 14:45:30 |  |" in md
+    assert "| BoolT | True |  |" in md
+    assert "| BoolF | False |  |" in md
+    assert "| Formula | 3 |  |" in md
+    assert "| Error | #DIV/0! |  |" in md
+    assert "| Merged Banner |  |  |" in md
+    assert "## Sheet: Empty\n\n*Empty sheet.*" in md
+
+    # Sparse huge xlsx (A1 and XFD1048576) must not hang or OOM
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    sparse = tmp_path / "sparse.xlsx"
+    with zipfile.ZipFile(sparse, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{od_rel}/sharedStrings"'
+            ' Target="sharedStrings.xml"/></Relationships>',
+        )
+        # Include phonetic <rPh> inside shared string to verify it is ignored
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            f'<sst xmlns="{xl_ns}">'
+            '<si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si>'
+            "</sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}">'
+            '<dimension ref="A1:XFD1048576"/>'
+            "<sheetData>"
+            '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+            '<row r="1048576"><c r="XFD1048576" t="inlineStr">'
+            "<is><t>Far</t></is></c></row>"
+            "</sheetData></worksheet>",
+        )
+
+    md_sparse = convert(sparse)
+    assert "| 東京 |" in md_sparse
+    assert "トウキョウ" not in md_sparse
+    assert "Columns beyond 256 omitted (sheet spans 16,384 columns)." in md_sparse
+
+
+def test_docx_nested_table_and_head_truncation(tmp_path: Path) -> None:
+    p = tmp_path / "nested.docx"
+    doc = Document()
+    outer = doc.add_table(rows=2, cols=2)
+    outer.cell(0, 0).text = "H1"
+    outer.cell(0, 1).text = "H2"
+    outer.cell(1, 0).text = "Row1"
+    inner = outer.cell(1, 1).add_table(rows=2, cols=2)
+    inner.cell(0, 0).text = "InA"
+    inner.cell(0, 1).text = "InB"
+    inner.cell(1, 0).text = "In1"
+    inner.cell(1, 1).text = "In2"
+    doc.save(str(p))
+
+    md = convert(p)
+    assert "| Row1 | InA InB In1 In2 |" in md
 
 
 @pytest.mark.parametrize("ext", [".xlsx", ".docx", ".pptx"])

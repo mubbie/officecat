@@ -1046,3 +1046,190 @@ def test_corrupt_and_invalid_ooxml_zip_exit_3(
         convert(bad_ooxml)
     assert exc.value.code == 3
     assert "corrupt or invalid" in capsys.readouterr().err.lower()
+
+
+def test_xlsx_fast_path_matches_iterparse_and_streams_identically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import officecat.readers.xlsx as xlsx
+
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+    def _make_wb(
+        fname: str,
+        sheet_xml: str | bytes,
+        sst_xml: str | bytes | None = None,
+    ) -> Path:
+        p = tmp_path / fname
+        rels = (
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+        )
+        if sst_xml is not None:
+            rels += (
+                f'<Relationship Id="rId2" Type="{od_rel}/sharedStrings"'
+                ' Target="sharedStrings.xml"/>'
+            )
+        rels += "</Relationships>"
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(
+                "_rels/.rels",
+                f'<Relationships xmlns="{rel_ns}">'
+                f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+                ' Target="xl/workbook.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+                '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+                "</sheets></workbook>",
+            )
+            zf.writestr("xl/_rels/workbook.xml.rels", rels)
+            if sst_xml is not None:
+                zf.writestr("xl/sharedStrings.xml", sst_xml)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        return p
+
+    # 1. Homogeneous >16-row table (hits _RowSchema + _PackedBlock), tricky
+    # numbers (trailing zeros, 0.0, -0.0, 0.00001, 1e5), SST, inlineStr, and a
+    # wider late row that triggers block padding.
+    rows = [
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+        '<c r="C1" t="s"><v>2</v></c></row>'
+    ]
+    nums = ["12.50", "12.00", "0.0", "-0.0", "0.00001", "1e5", "100.050", "0.250"]
+    for r in range(2, 42):
+        nv = nums[(r - 25) % len(nums)] if r >= 25 else f"{r}.50"
+        rows.append(
+            f'<row r="{r}"><c r="A{r}"><v>{nv}</v></c>'
+            f'<c r="B{r}" t="s"><v>{r % 3}</v></c>'
+            f'<c r="C{r}" t="inlineStr"><is><t>item|{r}</t></is></c></row>'
+        )
+    # Wider late row to verify _PackedBlock padding to final col_end
+    rows.append(
+        '<row r="42"><c r="A42"><v>99</v></c><c r="B42" t="s"><v>0</v></c>'
+        '<c r="C42" t="inlineStr"><is><t>end</t></is></c>'
+        '<c r="D42"><v>42</v></c></row>'
+    )
+    sst = (
+        f'<sst xmlns="{xl_ns}">'
+        "<si><t>Val</t></si><si><t>Tag</t></si><si><t>Note</t></si></sst>"
+    )
+    p_schema = _make_wb(
+        "schema.xlsx",
+        f'<worksheet xmlns="{xl_ns}"><sheetData>{"".join(rows)}'
+        "</sheetData></worksheet>",
+        sst,
+    )
+
+    # 2. Fallback edge cases: UTF-16LE, entities, CDATA, namespace prefix,
+    # single-quoted attributes, rich text + phonetic runs, formulas.
+    p_u16 = _make_wb(
+        "u16.xlsx",
+        (
+            f'<?xml version="1.0" encoding="UTF-16"?>'
+            f'<worksheet xmlns="{xl_ns}"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>'
+            '<row r="2"><c r="A2"><v>7</v></c></row>'
+            "</sheetData></worksheet>"
+        ).encode("utf-16"),
+    )
+    p_complex = _make_wb(
+        "complex.xlsx",
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<x:worksheet xmlns:x="{xl_ns}"><x:sheetData>'
+        "<x:row r='1'><x:c r='A1' t='inlineStr'><x:is><x:t>A &amp; B</x:t>"
+        "</x:is></x:c></x:row>"
+        '<x:row r="2"><x:c r="A2"><x:f>1+2</x:f><x:v>3</x:v></x:c></x:row>'
+        '<x:row r="3"><x:c r="A3" t="inlineStr"><x:is><x:t><![CDATA[c<d>]]>'
+        "</x:t></x:is></x:c></x:row>"
+        "</x:sheetData></x:worksheet>",
+    )
+
+    for target in (p_schema, p_u16, p_complex):
+        for kw in ({}, {"show_all": True}, {"headers": 0}, {"head": 5}):
+            fast_out = xlsx.to_markdown(target, **kw)
+            chunks_out = "\n".join(xlsx.iter_markdown_chunks(target, **kw))
+            assert chunks_out == fast_out
+
+            with monkeypatch.context() as mp:
+                def _force_fb(*_a: object, **_k: object) -> object:
+                    raise xlsx._FallbackToIterparse
+
+                mp.setattr(xlsx, "_read_sheet_fast", _force_fb)
+                mp.setattr(xlsx, "_load_needed_shared_strings_fast", _force_fb)
+                mp.setattr(
+                    xlsx._EagerSstCache, "ensure_loaded", lambda _self: None
+                )
+                iter_out = xlsx.to_markdown(target, **kw)
+            assert fast_out == iter_out
+
+    md_schema = xlsx.to_markdown(p_schema)
+    assert "| 12.5 | Tag | item\\|25 |  |" in md_schema
+    assert "| 12 | Note | item\\|26 |  |" in md_schema
+    assert "| 0 | Val | item\\|27 |  |" in md_schema
+    assert "| 1e-05 | Note | item\\|29 |  |" in md_schema
+    assert "| 100000 | Val | item\\|30 |  |" in md_schema
+    assert "| 99 | Val | end | 42 |" in md_schema
+
+
+def test_xlsx_default_stops_early_on_blank_formatted_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import officecat.readers.xlsx as xlsx
+
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+    # 2 data rows, then 120 blank formatted rows, then a late data row at 123.
+    parts = [
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>',
+        '<row r="2"><c r="A2"><v>1</v></c></row>',
+    ]
+    for r in range(3, 123):
+        parts.append(
+            f'<row r="{r}"><c r="A{r}" s="1"/><c r="B{r}" s="1"/></row>'
+        )
+    parts.append('<row r="123"><c r="A123"><v>999</v></c></row>')
+
+    p = tmp_path / "blank_fmt.xlsx"
+    with zipfile.ZipFile(p, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>{"".join(parts)}'
+            "</sheetData></worksheet>",
+        )
+
+    # Lower ROW_COUNT_SCAN_LIMIT to 50 so default preview stops early on blanks
+    # while --all still scans through all blank rows to row 123.
+    monkeypatch.setattr(xlsx, "ROW_COUNT_SCAN_LIMIT", 50)
+    md_default = convert(p)
+    assert "| 1 |" in md_default
+    assert "| 999 |" not in md_default
+
+    md_all = convert(p, show_all=True)
+    assert "| 1 |" in md_all
+    assert "blank rows omitted" in md_all
+    assert "| 999 |" in md_all

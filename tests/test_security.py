@@ -1084,3 +1084,63 @@ def test_sanitizer_property_invariants_and_unterminated_osc() -> None:
                 if cp < 32:
                     assert allow_nl and ch in ("\n", "\t")
                 assert not (0x7F <= cp <= 0x9F)
+
+
+def test_xlsx_fast_path_rejects_malformed_xml_and_row_element_bombs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import officecat.readers.xlsx as xlsx
+
+    # 1. Duplicate attributes and illegal XML control chars must still exit 3.
+    dup_attr = tmp_path / "dup_attr.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        dup_attr,
+        "xl/worksheets/sheet1.xml",
+        b'<?xml version="1.0"?><worksheet '
+        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1"><c r="A1" r="B1"><v>1</v></c></row>'
+        b"</sheetData></worksheet>",
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(dup_attr, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+    ctrl_xml = tmp_path / "ctrl_char.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        ctrl_xml,
+        "xl/worksheets/sheet1.xml",
+        b'<?xml version="1.0"?><worksheet '
+        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>bad\x01</t>'
+        b"</is></c></row></sheetData></worksheet>",
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(ctrl_xml, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+    # 2. Row element bomb exceeding MAX_ROW_ELEMENTS is rejected safely.
+    monkeypatch.setattr(xlsx, "MAX_ROW_ELEMENTS", 50)
+    many_cells = '<c r="A1" s="1"/>' * 80
+    row_bomb = tmp_path / "row_elems.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        row_bomb,
+        "xl/worksheets/sheet1.xml",
+        (
+            '<?xml version="1.0"?><worksheet '
+            'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<sheetData><row r="1">{many_cells}</row></sheetData></worksheet>'
+        ).encode("utf-8"),
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(row_bomb, sheet="1")
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err
+    assert "element count" in err

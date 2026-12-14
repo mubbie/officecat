@@ -270,6 +270,21 @@ def _view_file(
             print("Document is empty.")
         return
 
+    # ── Streaming plain path for XLSX (avoids full-output copy on --all) ──
+    if mode == "plain" and fmt_name == "xlsx" and head is None:
+        from officecat.readers import xlsx as _xlsx
+        from officecat.renderers import plain as _plain
+
+        chunks_iter = _xlsx.iter_markdown_chunks(
+            file,
+            sheet=sheet,
+            headers=headers,
+            show_all=show_all,
+        )
+        if not _plain.render_chunks(chunks_iter):
+            print("Document is empty.")
+        return
+
     # ── TUI line guardrail pushed down to readers so huge files stay bounded ──
     effective_head = head
     tui_cap: int | None = None

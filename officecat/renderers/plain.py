@@ -69,3 +69,19 @@ def render_stream(lines: Iterator[str], head: int | None = None) -> bool:
         _write_safe("\n".join(batch) + "\n")
 
     return saw_non_empty
+
+
+def render_chunks(chunks: Iterator[str]) -> bool:
+    """Stream pre-joined markdown chunks directly to stdout.
+
+    Each chunk is written followed by a newline, avoiding a full-document
+    string copy for large spreadsheets. Returns True if any non-empty content
+    was emitted, False if empty.
+    """
+    _prepare_stdout()
+    saw_non_empty = False
+    for chunk in chunks:
+        if not saw_non_empty and chunk.strip():
+            saw_non_empty = True
+        _write_safe(chunk + "\n")
+    return saw_non_empty

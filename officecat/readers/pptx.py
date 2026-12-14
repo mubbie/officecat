@@ -83,6 +83,38 @@ def _get_pic_name(pic_elem: ET.Element) -> str:
     return ""
 
 
+def _classify_pic_kind(pic_elem: ET.Element) -> str:
+    """Classify a <p:pic> element as Video, Audio, Media, or Image."""
+    nv = _find_child(pic_elem, "nvPicPr")
+    if nv is None:
+        return "Image"
+
+    nv_pr = _find_child(nv, "nvPr")
+    if nv_pr is not None:
+        has_media_ext = False
+        for node in nv_pr.iter():
+            tag = local_tag(node.tag)
+            if tag in ("videoFile", "quickTimeFile"):
+                return "Video"
+            if tag in ("audioFile", "audioCd", "wavAudioFile"):
+                return "Audio"
+            if tag == "media":
+                has_media_ext = True
+        if has_media_ext:
+            return "Media"
+
+    cnv = _find_child(nv, "cNvPr")
+    if cnv is not None:
+        for child in cnv:
+            if (
+                local_tag(child.tag) == "hlinkClick"
+                and (child.get("action") or "").lower() == "ppaction://media"
+            ):
+                return "Media"
+
+    return "Image"
+
+
 def _find_table_dimensions(gf_elem: ET.Element) -> tuple[int, int] | None:
     """Return (rows, cols) if a <p:graphicFrame> contains an <a:tbl>."""
     graphic = _find_child(gf_elem, "graphic")
@@ -241,7 +273,8 @@ def to_markdown(
                         stag = local_tag(shape.tag)
                         if stag == "pic":
                             pic_name = sanitize_inline(_get_pic_name(shape))
-                            body_lines.append(f"*[Image: {pic_name}]*")
+                            pic_kind = _classify_pic_kind(shape)
+                            body_lines.append(f"*[{pic_kind}: {pic_name}]*")
                         elif stag == "grpSp":
                             body_lines.append("*[Grouped content]*")
                         elif stag == "graphicFrame":

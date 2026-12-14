@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any, Optional
@@ -13,6 +14,8 @@ TUI_TABLE_LINE_CAP = 1000
 TUI_DOC_LINE_CAP = 2000
 UPDATE_TIMEOUT_SECONDS = 120
 VERSION_CHECK_TIMEOUT_SECONDS = 15
+
+_ASCII_INT_RE = re.compile(r"[+-]?[0-9]+")
 
 _APP: Any = None
 typer: Any = None
@@ -439,10 +442,9 @@ def _try_fast_view(args: list[str]) -> bool:
             if opt in ("--sheet", "-s"):
                 sheet = val
             else:
-                try:
-                    parsed = int(val)
-                except ValueError:
+                if not _ASCII_INT_RE.fullmatch(val):
                     return False
+                parsed = int(val)
                 if opt in ("--head", "-n"):
                     head = parsed
                 elif opt == "--slide":

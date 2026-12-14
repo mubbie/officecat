@@ -285,3 +285,18 @@ def test_cli_double_dash_and_equals_flags(
     assert code == 0
     assert len(out.splitlines()) == 3
     assert "| 1 | 2 |" in out
+
+
+def test_cli_fast_path_rejects_non_ascii_digits_like_typer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from officecat.cli import _try_fast_view
+
+    sample = str(FIXTURES / "sample.csv")
+    # Arabic-Indic '٥' and fullwidth '５' must not be accepted on the fast path
+    for digit in ("\u0665", "\uff15"):
+        assert _try_fast_view([sample, "--plain", "--head", digit]) is False
+        code, _, _ = _run_cli(
+            [sample, "--plain", "--head", digit], monkeypatch, capsys
+        )
+        assert code == 2

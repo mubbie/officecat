@@ -62,8 +62,8 @@ Files must be local. OneDrive/SharePoint files that are "cloud-only" (not synced
 | `--head N` | `-n N` | Show first N lines |
 | `--sheet S` | `-s S` | Select sheet by name or 1-based index (xlsx only) |
 | `--slide N` | | Show only slide N (pptx only) |
-| `--headers N` | `-h N` | Promote row N as headers (xlsx/csv, default: 1, 0 to disable) |
-| `--all` | `-a` | Disable the default 500-row cap |
+| `--headers N` | `-h N` | Use physical row N as headers and skip rows above N as preamble (xlsx/csv, default: 1, 0 to disable) |
+| `--all` | `-a` | Disable the default 500-row cap and raise the column cap to 16,384 |
 | `--version` | `-v` | Show version |
 
 ### TUI Key Bindings
@@ -121,10 +121,17 @@ Legacy binary formats (`.doc`, `.ppt`, `.xls`) show a conversion hint.
 - PPTX grouped shapes and embedded tables show as placeholders.
 - PPTX charts and SmartArt are not extracted.
 - XLSX formulas show cached/computed values, not formula strings.
-- Large spreadsheets are capped at 500 rows and 256 columns by default. Use `--all` to show everything.
+- Large spreadsheets and CSV/TSV files are capped at 500 rows and 256 columns by default; total row counting stops scanning at 10,000 rows (shown as `10,000+`) to keep previews fast. Use `--all` to stream all rows (column cap rises to 16,384; XLSX output is bounded at 10,000,000 cells).
 - TUI enforces a 1000-line cap on spreadsheets with `--all` (and 2000 lines on large documents) for performance. Use `--plain` for full output.
 - No decryption of password-protected files.
 - Legacy binary formats (.doc, .ppt, .xls) are not supported.
+
+## Changes in the next release
+
+- `--headers N` now skips rows `1..N-1` as preamble (counting physical rows from the first used row in both XLSX and CSV/TSV) rather than placing them below the header, and prints an explicit notice when `N` is beyond the last row of data.
+- Default tabular previews cap width at 256 columns (16,384 with `--all`) and report `10,000+` rows past 10,000 rows instead of scanning the entire file; `--plain --all` streams CSV/TSV in constant memory without dropping wider later rows.
+- Terminal escape sequences and unsafe control characters are stripped before rendering; binary files misnamed as `.csv`/`.tsv`, encrypted files, and hostile OOXML archives (DTDs/XXE, zip bombs, excessive nesting, shared-string expansion bombs) exit with code 3.
+- DOCX text boxes and content controls are extracted as separate blocks, PPTX embedded videos and audio show `[Video: ...]` / `[Audio: ...]` placeholders, and XLSX formula error cells render their Excel error value (e.g. `#DIV/0!`) rather than blank cells.
 
 ## License
 

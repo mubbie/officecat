@@ -247,6 +247,51 @@ def test_pptx_fixture_slide_selection_and_notes_edge_cases(
     assert "> **Notes:**" not in md_none_tf
 
 
+def test_pptx_video_audio_and_media_labels(tmp_path: Path) -> None:
+    slide_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"'
+        ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+        ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        ' xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">'
+        "<p:cSld><p:spTree>"
+        "<p:pic><p:nvPicPr>"
+        '<p:cNvPr id="2" name="demo.mp4"/>'
+        "<p:cNvPicPr/><p:nvPr><a:videoFile r:link=\"rId2\"/></p:nvPr>"
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic>"
+        "<p:pic><p:nvPicPr>"
+        '<p:cNvPr id="3" name="clip.mp3"/>'
+        "<p:cNvPicPr/><p:nvPr><a:audioFile r:link=\"rId3\"/></p:nvPr>"
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic>"
+        "<p:pic><p:nvPicPr>"
+        '<p:cNvPr id="4" name="generic.bin"/>'
+        "<p:cNvPicPr/><p:nvPr><p:extLst><p:ext uri=\"{0}\">"
+        '<p14:media r:embed="rId4"/></p:ext></p:extLst></p:nvPr>'
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic>"
+        "<p:pic><p:nvPicPr>"
+        '<p:cNvPr id="5" name="photo.png"/>'
+        "<p:cNvPicPr/><p:nvPr/>"
+        "</p:nvPicPr><p:blipFill/><p:spPr/></p:pic>"
+        "</p:spTree></p:cSld></p:sld>"
+    ).encode("utf-8")
+
+    p = tmp_path / "media.pptx"
+    with zipfile.ZipFile(FIXTURES / "sample.pptx", "r") as zin, zipfile.ZipFile(
+        p, "w"
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "ppt/slides/slide1.xml":
+                zout.writestr(item.filename, slide_xml)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    md = convert(p, slide=1)
+    assert "*[Video: demo.mp4]*" in md
+    assert "*[Audio: clip.mp3]*" in md
+    assert "*[Media: generic.bin]*" in md
+    assert "*[Image: photo.png]*" in md
+
+
 def test_csv_utf16_headers_skip_unclosed_quote_and_wide_cap(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -505,7 +505,7 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                                 )
                         elif table_depth > 0:
                             tbl_elems += 1
-                            if tbl_elems > unknown_limit * 2:
+                            if tbl_elems > _ooxml.MAX_DOCX_TABLE_ELEMENTS:
                                 raise UnsafeArchiveError(
                                     "XML part exceeds safe element count limit."
                                 )

@@ -1265,3 +1265,87 @@ def test_streamed_xml_unknown_element_bombs_rejected(
     assert exc.value.code == 3
     err = capsys.readouterr().err.lower()
     assert "rejected for safety" in err and "element count" in err
+
+
+def test_docx_table_cap_allows_big_tables_and_rejects_bombs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import officecat.readers._ooxml as ooxml
+
+    # A table is held in memory until it ends, so it has its own cap, well
+    # above the cap for skipped elements.
+    # The fixture's styles.xml alone has about 9,000 elements.
+    monkeypatch.setattr(ooxml, "MAX_UNKNOWN_XML_ELEMENTS", 10_000)
+    monkeypatch.setattr(ooxml, "MAX_DOCX_TABLE_ELEMENTS", 50_000)
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    def table(rows: int) -> str:
+        cell = "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>"
+        return "<w:tbl>" + "".join(
+            "<w:tr>" + "".join(cell.format(r * 6 + c) for c in range(6)) + "</w:tr>"
+            for r in range(rows)
+        ) + "</w:tbl>"
+
+    def docx(name: str, body: str) -> Path:
+        path = tmp_path / name
+        _replace_zip_member(
+            FIXTURES / "sample.docx",
+            path,
+            "word/document.xml",
+            f'<?xml version="1.0"?><w:document xmlns:w="{w_ns}">'
+            f"<w:body>{body}</w:body></w:document>".encode(),
+        )
+        return path
+
+    # 1000 rows of 6 cells is 25,001 elements: over twice the skipped-element cap,
+    # under the table cap. Two such tables in a row are fine too, since the
+    # count starts again at each top-level table.
+    md = convert(docx("two_tables.docx", table(1000) + table(1000)))
+    assert md.count("| 5999 |") == 2
+
+    # 2100 rows is 52,501 elements, over the table cap.
+    with pytest.raises(SystemExit) as exc:
+        convert(docx("big_table.docx", table(2100)))
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err and "element count" in err
+
+    # Tiny junk elements inside a table count the same way.
+    with pytest.raises(SystemExit) as exc:
+        convert(docx("junk_table.docx", "<w:tbl>" + "<x/>" * 50_100 + "</w:tbl>"))
+    assert exc.value.code == 3
+
+
+def test_pptx_element_cap_is_per_part_not_per_deck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pptx.util import Inches
+
+    import officecat.readers._ooxml as ooxml
+
+    prs = Presentation()
+    for s in range(40):
+        slide = prs.slides.add_slide(prs.slide_layouts[6])
+        for b in range(10):
+            box = slide.shapes.add_textbox(Inches(0), Inches(b), Inches(4), Inches(1))
+            box.text_frame.text = f"slide {s} box {b}"
+    deck = tmp_path / "big_deck.pptx"
+    prs.save(str(deck))
+
+    def elements(data: bytes) -> int:
+        return data.count(b"<") - data.count(b"</") - data.count(b"<?")
+
+    with zipfile.ZipFile(deck) as z:
+        counts = {
+            n: elements(z.read(n)) for n in z.namelist() if n.endswith(".xml")
+        }
+    per_part = max(counts.values())
+    slides = sum(v for n, v in counts.items() if n.startswith("ppt/slides/slide"))
+    # Every part fits under the cap, but the deck as a whole is far over it.
+    assert slides > 5 * per_part
+    monkeypatch.setattr(ooxml, "MAX_PARSE_XML_ELEMENTS", per_part)
+
+    md = convert(deck)
+    assert "slide 39 box 9" in md

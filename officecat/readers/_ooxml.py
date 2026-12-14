@@ -25,8 +25,9 @@ MAX_DOCX_COMPRESSION_RATIO = 350.0  # Streamed word/document.xml (e.g. blank for
 MAX_STREAM_COMPRESSION_RATIO = 1000.0  # Streamed xlsx worksheets & sharedStrings
 MAX_XML_TOKEN_BYTES = 2 * 1024 * 1024  # Max bytes between consecutive '<' chars
 MAX_PARSE_XML_ELEMENTS = 500_000  # Max elements for whole-tree parse_xml()
-MAX_TOTAL_PARSE_XML_ELEMENTS = 2_000_000  # Cumulative parse_xml() element cap
 MAX_UNKNOWN_XML_ELEMENTS = 1_000_000  # Max skipped/unknown elements in streams
+# One DOCX table is held in memory until it ends; about 65,000 rows of 6 cells
+MAX_DOCX_TABLE_ELEMENTS = 4_000_000
 MAX_PROLOG_BYTES = 64 * 1024
 MAX_XML_DEPTH = 128
 
@@ -327,7 +328,6 @@ class OoxmlPackage:
         self._archive_size = self.archive_size
         self._path = path
         self._total_nonstream_bytes = 0
-        self._total_parse_xml_elements = 0
         self._by_exact: dict[str, zipfile.ZipInfo] = {}
         self._by_lower: dict[str, zipfile.ZipInfo] = {}
         offsets: list[int] = []
@@ -456,12 +456,9 @@ class OoxmlPackage:
         ):
             if event == "start":
                 elem_count += 1
-                self._total_parse_xml_elements += 1
-                if (
-                    elem_count > elem_limit
-                    or self._total_parse_xml_elements
-                    > MAX_TOTAL_PARSE_XML_ELEMENTS
-                ):
+                # Each part's tree is dropped after use, and MAX_TOTAL_XML_BYTES
+                # already bounds the work across parts, so only count per part.
+                if elem_count > elem_limit:
                     raise UnsafeArchiveError(
                         "XML part exceeds safe element count limit."
                     )

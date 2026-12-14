@@ -187,6 +187,10 @@ class _MismatchedZipMemberStream:
                 raise InvalidArchiveError("Bad magic number for ZIP local header")
             if local_flags & 0x1:
                 raise EncryptedFileError("Encrypted ZIP entry")
+            if local_flags & 0x20:
+                raise InvalidArchiveError("Unsupported compressed patched ZIP entry")
+            if local_flags & 0x40:
+                raise EncryptedFileError("Encrypted ZIP entry (strong encryption)")
 
             data_offset = (
                 info.header_offset
@@ -248,6 +252,8 @@ class _MismatchedZipMemberStream:
                 out = self._decomp.decompress(self._decomp.unconsumed_tail, limit)
                 if out:
                     self._crc = zlib.crc32(out, self._crc)
+                    if self._decomp.eof:
+                        self._finalize_crc()
                     return out
                 if self._decomp.eof:
                     self._finalize_crc()
@@ -262,15 +268,21 @@ class _MismatchedZipMemberStream:
                 out = self._decomp.decompress(raw, limit)
                 if out:
                     self._crc = zlib.crc32(out, self._crc)
+                    if self._decomp.eof:
+                        self._finalize_crc()
                     return out
+                if self._decomp.eof:
+                    self._finalize_crc()
+                    return b""
                 continue
 
             tail = self._decomp.flush(limit)
             if tail:
                 self._crc = zlib.crc32(tail, self._crc)
-                return tail
+            if not self._decomp.eof:
+                raise zipfile.BadZipFile("Truncated ZIP deflate stream")
             self._finalize_crc()
-            return b""
+            return tail
 
 
 class OoxmlPackage:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import random
 import string
+import struct
 import subprocess
 import sys
 import zipfile
@@ -488,6 +489,28 @@ def test_zip_local_header_filename_mismatch_tolerated_safely(
     p_bad.write_bytes(bytes(bad_raw))
     with pytest.raises(SystemExit) as exc:
         convert(p_bad, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+    # Corrupting ONLY the central-directory CRC-32 of a valid deflated entry
+    # must fail in the same read where deflate hits EOF (even on small sheets
+    # where the parser breaks on </sheetData> before a trailing empty read).
+    bad_cd_crc = bytearray(raw)
+    cd_pos = bad_cd_crc.find(b"PK\x01\x02")
+    patched = False
+    while cd_pos != -1:
+        nlen = struct.unpack_from("<H", bad_cd_crc, cd_pos + 28)[0]
+        if bad_cd_crc[cd_pos + 46 : cd_pos + 46 + nlen] == target:
+            orig_crc = struct.unpack_from("<I", bad_cd_crc, cd_pos + 16)[0]
+            struct.pack_into("<I", bad_cd_crc, cd_pos + 16, orig_crc ^ 0xDEADBEEF)
+            patched = True
+            break
+        cd_pos = bad_cd_crc.find(b"PK\x01\x02", cd_pos + 4)
+    assert patched
+    p_bad_cd = tmp_path / "mismatch_bad_cd_crc.xlsx"
+    p_bad_cd.write_bytes(bytes(bad_cd_crc))
+    with pytest.raises(SystemExit) as exc:
+        convert(p_bad_cd, sheet="1")
     assert exc.value.code == 3
     assert "corrupt" in capsys.readouterr().err.lower()
 

@@ -110,7 +110,10 @@ def update() -> None:
         console.print(f"[red]Update failed:[/red]\n{result.stderr}")
         raise typer.Exit(1)
 
-    if "already satisfied" in result.stdout.lower():
+    if (
+        "successfully installed" not in result.stdout.lower()
+        and "already satisfied" in result.stdout.lower()
+    ):
         console.print(
             f"[green]Already up to date ({__version__}).[/green]"
         )
@@ -126,12 +129,17 @@ def update() -> None:
                 capture_output=True,
                 text=True,
             )
-            new_ver = ver_result.stdout.strip()
+            new_ver = ver_result.stdout.strip() or "unknown"
         except Exception:
             new_ver = "unknown"
-        console.print(
-            f"[green]Updated: {__version__} -> {new_ver}[/green]"
-        )
+        if new_ver == __version__:
+            console.print(
+                f"[green]Already up to date ({__version__}).[/green]"
+            )
+        else:
+            console.print(
+                f"[green]Updated: {__version__} -> {new_ver}[/green]"
+            )
 
 
 def _view_file(
@@ -154,6 +162,13 @@ def _view_file(
 
     if not file.exists():
         _error(f"File '{file}' not found.")
+    if not file.is_file():
+        _error(f"'{file}' is not a file.")
+
+    if head is not None and head < 1:
+        _error("--head must be a positive integer.")
+    if headers < 0:
+        _error("--headers must be 0 or greater.")
 
     # ── Validate format ──
     from officecat.detect import detect_format
@@ -162,8 +177,8 @@ def _view_file(
 
     # ── Validate format-specific flags ──
     fmt_name = fmt.value
-    if sheet is not None and fmt_name not in ("xlsx", "csv"):
-        _error("--sheet is only valid for xlsx, csv, and tsv files.")
+    if sheet is not None and fmt_name != "xlsx":
+        _error("--sheet is only valid for xlsx files.")
     if slide is not None and fmt_name != "pptx":
         _error("--slide is only valid for pptx files.")
     if headers != 1 and fmt_name not in ("xlsx", "csv"):
@@ -210,14 +225,21 @@ def _view_file(
         markdown = convert(file, **reader_opts)
 
     if not markdown or not markdown.strip():
-        print("Document is empty.")
+        if mode == "json":
+            from officecat.renderers import json_ as _json
+
+            _json.render(str(file), "")
+        else:
+            print("Document is empty.")
         return
+
+    if head is not None:
+        markdown = "\n".join(markdown.splitlines()[:head])
 
     # ── TUI guardrail for large tables ──
     if mode == "tui" and show_all and fmt_name in ("xlsx", "csv"):
-        line_count = markdown.count("\n")
-        if line_count > 1000:
-            lines = markdown.splitlines()
+        lines = markdown.splitlines()
+        if len(lines) > 1000:
             markdown = "\n".join(lines[:1000])
             markdown += (
                 "\n\n*TUI limited to first 1000 lines."
@@ -233,7 +255,7 @@ def _view_file(
     elif mode == "rich":
         from officecat.renderers import rich as _rich
 
-        _rich.render(markdown, head=head)
+        _rich.render(markdown)
     elif mode == "json":
         from officecat.renderers import json_ as _json
 
@@ -241,7 +263,7 @@ def _view_file(
     else:
         from officecat.renderers import plain as _plain
 
-        _plain.render(markdown, head=head)
+        _plain.render(markdown)
 
 
 def _error(msg: str) -> None:
@@ -255,9 +277,6 @@ def cli_entry() -> None:
     # inject "view" so typer routes it correctly.
     if len(sys.argv) > 1:
         first = sys.argv[1]
-        if (
-            first not in ("update", "--help", "--version", "-v")
-            and not first.startswith("--")
-        ):
+        if first not in ("update", "view", "--help", "--version", "-v"):
             sys.argv.insert(1, "view")
     app()

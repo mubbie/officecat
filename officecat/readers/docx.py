@@ -24,8 +24,13 @@ def _classify_style(style_name: str | None) -> str | None:
     return None
 
 
-def _escape_pipe(text: str) -> str:
-    return text.replace("|", "\\|")
+def _escape_cell(text: str) -> str:
+    return (
+        text.replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("|", "\\|")
+    )
 
 
 def _table_to_markdown(table) -> str:
@@ -38,7 +43,7 @@ def _table_to_markdown(table) -> str:
         for cell in cells:
             if prev_tc is not None and cell._tc is prev_tc:
                 continue
-            row_text.append(_escape_pipe(cell.text.strip()))
+            row_text.append(_escape_cell(cell.text.strip()))
             prev_tc = cell._tc
         rows.append(row_text)
 
@@ -82,7 +87,10 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                 file=sys.stderr,
             )
             raise SystemExit(3)
-        raise
+        from officecat.readers._errors import report_open_error
+
+        report_open_error(path)
+        raise SystemExit(3)
 
     blocks: list[str] = []
     block_count = 0

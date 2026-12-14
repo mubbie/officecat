@@ -15,6 +15,7 @@ from typing import NamedTuple
 from officecat.readers._errors import fail_ooxml_error, safe_stderr
 from officecat.readers._ooxml import (
     MAX_STREAM_PART_BYTES,
+    MAX_XML_DEPTH,
     MAX_XML_PART_BYTES,
     InvalidArchiveError,
     OoxmlPackage,
@@ -85,14 +86,26 @@ class _PackedBlock(NamedTuple):
 _XML_ENCODING_RE = re.compile(
     r"""<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)["']""", re.IGNORECASE
 )
-_XMLNS_PREFIX_RE = re.compile(r"""\bxmlns:([A-Za-z_][\w.-]*)\s*=""")
+_XMLNS_DECL_RE = re.compile(
+    r"""\s+(xmlns(?::[A-Za-z_][\w.-]*)?)\s*=\s*("[^"]*"|'[^']*')"""
+)
+_WORKSHEET_OPEN_RE = re.compile(
+    r"""<worksheet(?:\s+(?:[^"'>]|"[^"]*"|'[^']*')*)?>"""
+)
 _XML_ILLEGAL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
-_SHEETDATA_OPEN_RE = re.compile(r"<sheetData(?:\s+[^>]*)?>")
+_SHEETDATA_OPEN_RE = re.compile(
+    r"""<sheetData(?:[\s/](?:[^"'>]|"[^"]*"|'[^']*')*)?>"""
+)
 _SST_OPEN_RE = re.compile(r"<sst(?:\s+[^>]*)?>")
 _WS_RE = re.compile(r"\s*")
-_ROW_OPEN_RE = re.compile(
-    r'<row((?:\s+[A-Za-z_][\w.:-]*="[^"<&\r\n\t]*")*)\s*(/?)>'
+_ATTRS_PAT = r'(?:\s+[A-Za-z_][\w.:-]*="[^"<&\r\n\t]*")*'
+_F_TEXT_PAT = r"[^<&\r]*(?:&(?:amp|lt|gt|quot|apos);[^<&\r]*)*"
+_SAFE_F_BODY_PAT = (
+    r"[^<&\r\x00-\x08\x0b\x0c\x0e-\x1f\]]*"
+    r"(?:(?:&(?:amp|lt|gt|quot|apos);|\](?!\]>))"
+    r"[^<&\r\x00-\x08\x0b\x0c\x0e-\x1f\]]*)*"
 )
+_ROW_OPEN_RE = re.compile(rf"<row({_ATTRS_PAT})\s*(/?)>")
 _ATTR_KV_RE = re.compile(r'([A-Za-z_][\w.:-]*)="([^"<&\r\n\t]*)"')
 _BLANK_C_ROW_RE = re.compile(
     r'^(?:\s*<c\s+r="[A-Za-z]+\d+"(?:\s+s="\d+")?\s*/>)+\s*$'
@@ -102,9 +115,12 @@ _BLANK_C_ITEM_RE = re.compile(
 )
 _FIRST_C_REF_RE = re.compile(r'<c\s+r="([A-Za-z]+\d+)"')
 _FAST_CELL_RE = re.compile(
-    r'\s*<c((?:\s+[A-Za-z_][\w.:-]*="[^"<&\r\n\t]*")*)\s*'
-    r"(?:/>|>\s*(?:"
+    rf"\s*<c({_ATTRS_PAT})\s*"
+    r"(?:/>|>\s*"
+    rf"(?:<f({_ATTRS_PAT})\s*(?:(/>)|>({_F_TEXT_PAT})</f>)\s*)?"
+    r"(?:"
     r"<v>([^<&\r]*)</v>"
+    r"|<v\s*/>"
     r'|<is>\s*(?:<t(?:\s+xml:space="preserve")?>([^<&\r]*)</t>'
     r'|<t(?:\s+xml:space="preserve")?/>)\s*</is>'
     r")?\s*</c>)"
@@ -908,6 +924,40 @@ def _row_has_non_empty_cell(row_elem: ET.Element) -> bool:
     return False
 
 
+def _extract_row_wrapper(
+    header_prefix: str, sd_tag: str
+) -> tuple[str, set[str]]:
+    """Build a wrapper opening tag carrying <worksheet>/<sheetData> namespaces."""
+    pos = 0
+    hlen = len(header_prefix)
+    while pos < hlen:
+        while pos < hlen and header_prefix[pos] in " \t\r\n\ufeff":
+            pos += 1
+        if header_prefix.startswith("<?", pos):
+            end_pi = header_prefix.find("?>", pos + 2)
+            if end_pi == -1:
+                raise _FallbackToIterparse
+            pos = end_pi + 2
+            continue
+        break
+    m_ws = _WORKSHEET_OPEN_RE.match(header_prefix, pos)
+    if m_ws is None:
+        raise _FallbackToIterparse
+    xmlns_decls: dict[str, str] = {}
+    for m in _XMLNS_DECL_RE.finditer(m_ws.group(0)):
+        xmlns_decls[m.group(1)] = m.group(2)
+    for m in _XMLNS_DECL_RE.finditer(sd_tag):
+        xmlns_decls[m.group(1)] = m.group(2)
+    declared_prefixes = {k.split(":", 1)[1] for k in xmlns_decls if ":" in k}
+    declared_prefixes.add("xml")
+    if xmlns_decls:
+        decl_str = " ".join(f"{k}={v}" for k, v in xmlns_decls.items())
+        wrap_open = f"<_w {decl_str}>"
+    else:
+        wrap_open = "<_w>"
+    return wrap_open, declared_prefixes
+
+
 def _parse_attrs_checked(
     attrs_str: str, declared_prefixes: set[str]
 ) -> dict[str, str]:
@@ -1022,8 +1072,24 @@ def _build_row_schema(
         pos = m.end()
 
         c_attrs_str = m.group(1)
-        v_text = m.group(2)
-        inline_text = m.group(3)
+        f_attrs_str = m.group(2)
+        f_self_close = m.group(3)
+        v_text = m.group(5)
+        inline_text = m.group(6)
+
+        if f_attrs_str is not None:
+            if f_self_close is not None:
+                f_literal = f"<f{f_attrs_str}/>"
+                if f_literal not in c_raw:
+                    return None
+                f_pat = re.escape(f_literal)
+            else:
+                f_open_literal = f"<f{f_attrs_str}>"
+                if f_open_literal not in c_raw:
+                    return None
+                f_pat = f"{re.escape(f_open_literal)}{_SAFE_F_BODY_PAT}</f>"
+        else:
+            f_pat = ""
 
         expected_col = col_letter(col_idx)
         c_ref_token = f'r="{expected_col}{r_str}"'
@@ -1050,7 +1116,7 @@ def _build_row_schema(
             parts.append(
                 f"<c{re.escape(c_before_r)}"
                 f'r="{expected_col}\\1"'
-                f"{re.escape(c_after_r)}><v>({_SAFE_NUM_PAT})</v></c>"
+                f"{re.escape(c_after_r)}>{f_pat}<v>({_SAFE_NUM_PAT})</v></c>"
             )
             num_indices.append(col_idx)
         elif cell_type == "s":
@@ -1059,9 +1125,18 @@ def _build_row_schema(
             parts.append(
                 f"<c{re.escape(c_before_r)}"
                 f'r="{expected_col}\\1"'
-                f'{re.escape(c_after_r)}><v>(0|[1-9]\\d*)</v></c>'
+                f"{re.escape(c_after_r)}>{f_pat}<v>(0|[1-9]\\d*)</v></c>"
             )
             sst_indices.append(col_idx)
+        elif cell_type == "str":
+            if v_text is None or v_text == "":
+                return None
+            parts.append(
+                f"<c{re.escape(c_before_r)}"
+                f'r="{expected_col}\\1"'
+                f"{re.escape(c_after_r)}>{f_pat}<v>([^<&\\r]+)</v></c>"
+            )
+            inline_indices.append(col_idx)
         elif cell_type == "inlineStr":
             if inline_text is None or inline_text == "":
                 return None
@@ -1072,7 +1147,7 @@ def _build_row_schema(
             parts.append(
                 f"<c{re.escape(c_before_r)}"
                 f'r="{expected_col}\\1"'
-                f"{re.escape(c_after_r)}><is>{t_open}([^<&\\r]+)</t></is></c>"
+                f"{re.escape(c_after_r)}>{f_pat}<is>{t_open}([^<&\\r]+)</t></is></c>"
             )
             inline_indices.append(col_idx)
         else:
@@ -1193,15 +1268,25 @@ def _read_sheet_fast(
             raise _FallbackToIterparse
 
         header_prefix = buf[: m_sd.end()]
+        sd_tag = m_sd.group(0)
+        is_empty_sd = sd_tag.endswith("/>")
         try:
-            hdr_root = ET.fromstring(header_prefix + "</sheetData></worksheet>")
+            hdr_root = ET.fromstring(
+                header_prefix
+                + ("</worksheet>" if is_empty_sd else "</sheetData></worksheet>")
+            )
         except ET.ParseError as exc:
             raise _FallbackToIterparse from exc
         if local_tag(hdr_root.tag) != "worksheet":
             raise _FallbackToIterparse
+        if is_empty_sd:
+            if not len(hdr_root) or local_tag(hdr_root[-1].tag) != "sheetData":
+                raise _FallbackToIterparse
+            return data
 
-        declared_prefixes = set(_XMLNS_PREFIX_RE.findall(header_prefix))
-        declared_prefixes.add("xml")
+        row_wrap_open, declared_prefixes = _extract_row_wrapper(
+            header_prefix, sd_tag
+        )
 
         pos = m_sd.end()
         row_open_match = _ROW_OPEN_RE.match
@@ -1314,6 +1399,8 @@ def _read_sheet_fast(
                             if s_inline:
                                 for ii in s_inline:
                                     iv = vals[ii]
+                                    if "]]>" in iv:
+                                        raise _FallbackToIterparse
                                     if (
                                         not iv.isascii()
                                         or not iv.isprintable()
@@ -1533,22 +1620,37 @@ def _read_sheet_fast(
                         break
                     cpos = cm.end()
                     c_attrs = _parse_attrs_checked(cm.group(1), declared_prefixes)
+                    f_attrs_str = cm.group(2)
+                    if f_attrs_str:
+                        _parse_attrs_checked(f_attrs_str, declared_prefixes)
+                    f_text = cm.group(4)
+                    if f_text:
+                        if (
+                            not f_text.isascii() or not f_text.isprintable()
+                        ) and illegal_search(f_text) is not None:
+                            raise _FallbackToIterparse
+                        if "]]>" in f_text:
+                            raise _FallbackToIterparse
                     ref = c_attrs.get("r")
                     if first_cell_ref is None:
                         first_cell_ref = ref or ""
 
-                    v_text = cm.group(2)
-                    inline_text = cm.group(3)
-                    if v_text is not None and v_text != "":
+                    v_text = cm.group(5)
+                    inline_text = cm.group(6)
+                    if v_text:
                         if (
                             not v_text.isascii() or not v_text.isprintable()
                         ) and illegal_search(v_text) is not None:
                             raise _FallbackToIterparse
-                    if inline_text is not None and inline_text != "":
+                        if "]]>" in v_text:
+                            raise _FallbackToIterparse
+                    if inline_text:
                         if (
                             not inline_text.isascii()
                             or not inline_text.isprintable()
                         ) and illegal_search(inline_text) is not None:
+                            raise _FallbackToIterparse
+                        if "]]>" in inline_text:
                             raise _FallbackToIterparse
 
                     if counting_only:
@@ -1596,17 +1698,27 @@ def _read_sheet_fast(
                     row_xml = buf[row_start:next_pos]
                     if "<!" in row_xml or "<?" in row_xml:
                         raise _FallbackToIterparse
-                    # If row uses non-xml namespace prefixes, fall back to iterparse.
-                    if ":" in row_xml:
-                        cleaned_xml = row_xml.replace('xml:space="preserve"', "")
-                        if ":" in cleaned_xml:
-                            raise _FallbackToIterparse
                     try:
-                        row_elem = ET.fromstring(row_xml)
+                        wrap_elem = ET.fromstring(
+                            row_wrap_open + row_xml + "</_w>"
+                        )
                     except ET.ParseError as exc:
                         raise _FallbackToIterparse from exc
-                    if local_tag(row_elem.tag) != "row":
+                    if (
+                        len(wrap_elem) != 1
+                        or local_tag(wrap_elem[0].tag) != "row"
+                    ):
                         raise _FallbackToIterparse
+                    row_elem = wrap_elem[0]
+                    depth_stack: list[tuple[ET.Element, int]] = [(row_elem, 3)]
+                    while depth_stack:
+                        node, d = depth_stack.pop()
+                        if d > MAX_XML_DEPTH:
+                            raise UnsafeArchiveError(
+                                "XML nesting depth exceeds safe limit."
+                            )
+                        for ch in node:
+                            depth_stack.append((ch, d + 1))
                     parsed_via_et = True
 
                 pos = next_pos

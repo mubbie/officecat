@@ -1323,3 +1323,142 @@ def test_xlsx_default_stops_early_on_blank_formatted_rows(
         out = capsys.readouterr().out
         text = json.loads(out)["markdown"] if is_json else out
         assert notice in text
+
+
+def test_xlsx_fast_path_handles_formulas_and_namespaced_et_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import officecat.readers.xlsx as xlsx
+
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    x14_ns = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"
+
+    def _make_wb(name: str, sheet_xml: str) -> Path:
+        p = tmp_path / name
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(
+                "_rels/.rels",
+                f'<Relationships xmlns="{rel_ns}">'
+                f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+                ' Target="xl/workbook.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+                '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+                "</sheets></workbook>",
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                f'<Relationships xmlns="{rel_ns}">'
+                f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+                ' Target="worksheets/sheet1.xml"/></Relationships>',
+            )
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        return p
+
+    # 1. Formula sheet with Excel spans="1:4" and x14ac:dyDescent="0.25",
+    # shared formulas, entity-bearing formulas, empty cached values, rich text,
+    # and <extLst> (uses per-row ET wrapper without bailing to iterparse).
+    rows = [
+        '<row r="1" spans="1:4" x14ac:dyDescent="0.25">'
+        '<c r="A1" t="inlineStr"><is><t>A</t></is></c>'
+        '<c r="B1" t="inlineStr"><is><t>B</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>Sum</t></is></c>'
+        '<c r="D1" t="inlineStr"><is><t>Note</t></is></c></row>'
+    ]
+    for r in range(2, 30):
+        f_cell = (
+            f'<c r="C{r}"><f>SUM(A{r}:B{r})</f><v>{r * 3}</v></c>'
+            if r < 25
+            else f'<c r="C{r}"><f t="shared" si="0"/><v>{r * 3}</v></c>'
+        )
+        rows.append(
+            f'<row r="{r}" spans="1:4" x14ac:dyDescent="0.25">'
+            f'<c r="A{r}"><v>{r}</v></c>'
+            f'<c r="B{r}"><v>{r * 2}</v></c>'
+            f"{f_cell}"
+            f'<c r="D{r}" t="str"><f>IF(A{r}&lt;10,"lo","hi")</f>'
+            f"<v>{'lo' if r < 10 else 'hi'}</v></c></row>"
+        )
+    # Row with rich text + extLst + x14ac:dyDescent (hits per-row ET wrapper)
+    rows.append(
+        '<row r="30" spans="1:4" x14ac:dyDescent="0.25">'
+        '<c r="A30" t="inlineStr"><is><r><rPr><b/></rPr><t>Bold</t></r>'
+        '<r><t xml:space="preserve"> text</t></r></is></c>'
+        '<c r="B30"><f>1/0</f><v/></c>'
+        '<c r="C30"><f>A1+B1</f></c>'
+        '<c r="D30" t="str"><f>A30&amp;B30</f><v>ok</v>'
+        '<extLst><ext uri="http://example.com"/></extLst></c></row>'
+    )
+    p_formula = _make_wb(
+        "formula_ns.xlsx",
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<worksheet xmlns="{xl_ns}" xmlns:r="{od_rel}" xmlns:x14ac="{x14_ns}">'
+        f'<sheetData>{"".join(rows)}</sheetData></worksheet>',
+    )
+
+    p_empty_sd = _make_wb(
+        "empty_sd.xlsx",
+        f'<?xml version="1.0" encoding="UTF-8"?>'
+        f'<worksheet xmlns="{xl_ns}"><sheetData/></worksheet>',
+    )
+
+    # Assert fast path succeeds without ever calling _read_sheet_iterparse.
+    def _forbid_iterparse(*_a: object, **_k: object) -> object:
+        raise AssertionError("unexpected fallback to _read_sheet_iterparse")
+
+    for target in (p_formula, p_empty_sd):
+        with monkeypatch.context() as mp:
+            mp.setattr(xlsx, "_read_sheet_iterparse", _forbid_iterparse)
+            fast_md = xlsx.to_markdown(target, show_all=True)
+
+        with monkeypatch.context() as mp:
+            def _force_fb(*_a: object, **_k: object) -> object:
+                raise xlsx._FallbackToIterparse
+
+            mp.setattr(xlsx, "_read_sheet_fast", _force_fb)
+            iter_md = xlsx.to_markdown(target, show_all=True)
+
+        assert fast_md == iter_md
+
+    assert "| Bold text |  |  | ok |" in xlsx.to_markdown(p_formula, show_all=True)
+    assert "| 29 | 58 | 87 | hi |" in xlsx.to_markdown(p_formula, show_all=True)
+
+    # Malformed formula / undeclared prefix on row or <f> must still exit 3.
+    for bad_name, bad_row in (
+        (
+            "bad_f_dup.xlsx",
+            '<row r="1"><c r="A1"><f t="a" t="b">1+1</f><v>2</v></c></row>',
+        ),
+        (
+            "bad_f_ns.xlsx",
+            '<row r="1"><c r="A1"><f zz:x="1">1+1</f><v>2</v></c></row>',
+        ),
+        (
+            "bad_row_ns.xlsx",
+            '<row r="1" zz:x="1"><c r="A1" t="inlineStr">'
+            "<is><r><t>a</t></r></is></c></row>",
+        ),
+        (
+            "bad_f_ctrl.xlsx",
+            '<row r="1"><c r="A1"><f>1\x01+1</f><v>2</v></c></row>',
+        ),
+        (
+            "bad_f_cdata_end.xlsx",
+            '<row r="1"><c r="A1"><f>a]]>b</f><v>2</v></c></row>',
+        ),
+    ):
+        p_bad = _make_wb(
+            bad_name,
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<worksheet xmlns="{xl_ns}"><sheetData>{bad_row}</sheetData></worksheet>',
+        )
+        with pytest.raises(SystemExit) as exc:
+            convert(p_bad)
+        assert exc.value.code == 3
+        assert "corrupt" in capsys.readouterr().err.lower()

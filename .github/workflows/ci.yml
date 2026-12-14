@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff mypy
-      - run: ruff check officecat/
+      - run: ruff check officecat/ tests/
       - run: mypy officecat/ --ignore-missing-imports
 
   test:
@@ -39,7 +39,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e .
+      - run: pip install -e ".[dev]"
+      - run: pytest
       - run: officecat --help
       - run: officecat tests/fixtures/sample.csv --plain
       - run: officecat tests/fixtures/sample.docx --plain

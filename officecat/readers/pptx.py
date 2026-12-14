@@ -34,7 +34,10 @@ def to_markdown(
                 file=sys.stderr,
             )
             raise SystemExit(3)
-        raise
+        from officecat.readers._errors import report_open_error
+
+        report_open_error(path)
+        raise SystemExit(3)
 
     total_slides = len(prs.slides)
 
@@ -90,10 +93,14 @@ def to_markdown(
 
         # Notes
         if sld.has_notes_slide:
-            notes_text = sld.notes_slide.notes_text_frame.text.strip()
+            notes_tf = sld.notes_slide.notes_text_frame
+            notes_text = notes_tf.text.strip() if notes_tf is not None else ""
             if notes_text:
                 body_lines.append("")
-                body_lines.append(f"> **Notes:** {notes_text}")
+                note_lines = notes_text.splitlines()
+                body_lines.append(f"> **Notes:** {note_lines[0]}")
+                for extra_line in note_lines[1:]:
+                    body_lines.append(f"> {extra_line}")
 
         sections.append("\n".join(body_lines))
 

@@ -8,8 +8,13 @@ from pathlib import Path
 DEFAULT_ROW_CAP = 500
 
 
-def _escape_pipe(text: str) -> str:
-    return text.replace("|", "\\|")
+def _escape_cell(text: str) -> str:
+    return (
+        text.replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("|", "\\|")
+    )
 
 
 def _col_letter(index: int) -> str:
@@ -26,7 +31,7 @@ def _col_letter(index: int) -> str:
 def _format_cell(value: object) -> str:
     if value is None:
         return ""
-    if isinstance(value, float) and value == int(value):
+    if isinstance(value, float) and value.is_integer():
         return str(int(value))
     if hasattr(value, "isoformat"):
         return str(value.isoformat())
@@ -56,32 +61,30 @@ def to_markdown(
                 file=sys.stderr,
             )
             raise SystemExit(3)
-        if "zip" in msg or "invalid" in msg or "corrupt" in msg:
-            from officecat.readers._errors import report_open_error
+        from officecat.readers._errors import report_open_error
 
-            report_open_error(path)
-            raise SystemExit(3)
-        raise
+        report_open_error(path)
+        raise SystemExit(3)
 
     all_sheet_names = wb.sheet_names
 
     if sheet is not None:
-        # Try as 1-based index
-        try:
-            idx = int(sheet)
-            if 1 <= idx <= len(all_sheet_names):
-                sheets_to_read = [all_sheet_names[idx - 1]]
-            else:
-                print(
-                    f"Error: Sheet index {idx} out of range. "
-                    f"Available: {', '.join(all_sheet_names)}",
-                    file=sys.stderr,
-                )
-                raise SystemExit(1)
-        except ValueError:
-            if sheet in all_sheet_names:
-                sheets_to_read = [sheet]
-            else:
+        if sheet in all_sheet_names:
+            sheets_to_read = [sheet]
+        else:
+            # Try as 1-based index
+            try:
+                idx = int(sheet)
+                if 1 <= idx <= len(all_sheet_names):
+                    sheets_to_read = [all_sheet_names[idx - 1]]
+                else:
+                    print(
+                        f"Error: Sheet index {idx} out of range. "
+                        f"Available: {', '.join(all_sheet_names)}",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(1)
+            except ValueError:
                 print(
                     f"Error: Sheet '{sheet}' not found. "
                     f"Available: {', '.join(all_sheet_names)}",
@@ -102,27 +105,28 @@ def to_markdown(
 
         for i, row in enumerate(ws.iter_rows(), start=1):
             if headers > 0 and i == headers:
-                header_row = [_escape_pipe(_format_cell(c)) for c in row]
+                header_row = [_escape_cell(_format_cell(c)) for c in row]
                 continue
 
             total_rows += 1
             if row_cap is not None and len(data_rows) >= row_cap:
                 continue
-            data_rows.append([_escape_pipe(_format_cell(c)) for c in row])
+            data_rows.append([_escape_cell(_format_cell(c)) for c in row])
 
-        if not header_row:
-            if data_rows:
-                col_count = max(len(r) for r in data_rows)
-            else:
-                col_count = 0
-            header_row = [_col_letter(i) for i in range(col_count)]
+        col_count = max(
+            len(header_row),
+            max((len(r) for r in data_rows), default=0),
+        )
+        if col_count > len(header_row):
+            header_row = header_row + [
+                _col_letter(i) for i in range(len(header_row), col_count)
+            ]
 
         section_lines: list[str] = [f"## Sheet: {sheet_name}", ""]
 
         if not header_row:
             section_lines.append("*Empty sheet.*")
         else:
-            col_count = len(header_row)
             section_lines.append("| " + " | ".join(header_row) + " |")
             section_lines.append("| " + " | ".join(["---"] * col_count) + " |")
 

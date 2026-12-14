@@ -43,13 +43,18 @@ _BUILTIN_DATE_FMTS = {
     50, 51, 52, 53, 54, 55, 56, 57, 58,
 }
 _BUILTIN_TIME_FMTS = {18, 19, 20, 21, 32, 33, 34, 35, 45, 46, 47}
+_BUILTIN_FRAC_TIME_FMTS = {47}
 _BUILTIN_DATETIME_FMTS = {22}
 
 _QUOTED_OR_ESCAPED_RE = re.compile(r'"[^"]*"|\\.|_.|\*.')
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _DURATION_RE = re.compile(r"\[[hms]+\]", re.IGNORECASE)
+_FRAC_SEC_RE = re.compile(r"(?:s+|\[s+\])\.0+", re.IGNORECASE)
 _AMPM_RE = re.compile(r"am/pm|a/p", re.IGNORECASE)
 _DT_TOKEN_RE = re.compile(r"y+|d+|m+|h+|s+")
+
+# Style date spec: (kind, has_fractional_seconds).
+_DateStyle = tuple[str, bool]
 
 # Cell values collected during pass 1: either resolved text or ("sst", index).
 _CellToken = str | tuple[str, int]
@@ -162,10 +167,17 @@ def _classify_format_code(code: str) -> str | None:
     return None
 
 
+def _format_has_fractional_seconds(code: str) -> bool:
+    """Return True if an Excel custom format code requests sub-second digits."""
+    first_section = code.split(";")[0]
+    cleaned = _QUOTED_OR_ESCAPED_RE.sub("", first_section)
+    return _FRAC_SEC_RE.search(cleaned) is not None
+
+
 def _load_style_date_kinds(
     pkg: OoxmlPackage, wb_rels: dict[str, tuple[str, str]]
-) -> list[str | None]:
-    """Return a list mapping cell style index `s` -> date/time kind or None."""
+) -> list[_DateStyle | None]:
+    """Return a list mapping cell style index `s` -> (date/time kind, frac_secs)."""
     styles_path: str | None = None
     for rel_type, target in wb_rels.values():
         if rel_type.endswith("/styles"):
@@ -177,8 +189,8 @@ def _load_style_date_kinds(
         return []
 
     root = pkg.parse_xml(styles_path, max_bytes=MAX_XML_PART_BYTES)
-    custom_fmts: dict[int, str | None] = {}
-    xf_kinds: list[str | None] = []
+    custom_fmts: dict[int, _DateStyle | None] = {}
+    xf_kinds: list[_DateStyle | None] = []
 
     for child in root:
         ctag = local_tag(child.tag)
@@ -190,7 +202,12 @@ def _load_style_date_kinds(
                 code = nf.get("formatCode")
                 if nid_s is not None and code is not None:
                     try:
-                        custom_fmts[int(nid_s)] = _classify_format_code(code)
+                        kind = _classify_format_code(code)
+                        custom_fmts[int(nid_s)] = (
+                            (kind, _format_has_fractional_seconds(code))
+                            if kind is not None
+                            else None
+                        )
                     except ValueError:
                         pass
         elif ctag == "cellXfs":
@@ -198,26 +215,32 @@ def _load_style_date_kinds(
                 if local_tag(xf.tag) != "xf":
                     continue
                 nid_s = xf.get("numFmtId")
-                kind: str | None = None
+                style: _DateStyle | None = None
                 if nid_s is not None:
                     try:
                         nid = int(nid_s)
                     except ValueError:
                         nid = -1
                     if nid in custom_fmts:
-                        kind = custom_fmts[nid]
+                        style = custom_fmts[nid]
                     elif nid in _BUILTIN_DATE_FMTS:
-                        kind = "date"
+                        style = ("date", False)
                     elif nid in _BUILTIN_TIME_FMTS:
-                        kind = "time"
+                        style = ("time", nid in _BUILTIN_FRAC_TIME_FMTS)
                     elif nid in _BUILTIN_DATETIME_FMTS:
-                        kind = "datetime"
-                xf_kinds.append(kind)
+                        style = ("datetime", False)
+                xf_kinds.append(style)
 
     return xf_kinds
 
 
-def _format_excel_serial(val: float, kind: str, *, date1904: bool) -> str:
+def _format_excel_serial(
+    val: float,
+    kind: str,
+    *,
+    date1904: bool,
+    fractional_seconds: bool = False,
+) -> str:
     """Format an Excel serial float according to its date/time kind."""
     if math.isnan(val) or math.isinf(val):
         return _format_cell(val)
@@ -225,22 +248,31 @@ def _format_excel_serial(val: float, kind: str, *, date1904: bool) -> str:
     if kind == "timedelta":
         if abs(val) > 3_650_000:
             return _format_cell(val)
-        total_ms = round(val * 86_400_000)
-        return str(datetime.timedelta(milliseconds=total_ms))
+        if fractional_seconds:
+            total_ms = round(val * 86_400_000)
+            return str(datetime.timedelta(milliseconds=total_ms))
+        total_secs = round(val * 86_400)
+        return str(datetime.timedelta(seconds=total_secs))
 
     if val < 0 or val > 2_958_465:
         return _format_cell(val)
 
     whole = int(math.floor(val))
     frac = val - whole
-    # Round fractional days to milliseconds (matching Excel/calamine precision).
-    total_ms = round(frac * 86_400_000)
-    if total_ms >= 86_400_000:
-        whole += total_ms // 86_400_000
-        total_ms %= 86_400_000
+    if fractional_seconds:
+        total_ms = round(frac * 86_400_000)
+        if total_ms >= 86_400_000:
+            whole += total_ms // 86_400_000
+            total_ms %= 86_400_000
+        secs_int, millis = divmod(total_ms, 1000)
+        micros = millis * 1000
+    else:
+        secs_int = round(frac * 86_400)
+        if secs_int >= 86_400:
+            whole += secs_int // 86_400
+            secs_int %= 86_400
+        micros = 0
 
-    secs_int, millis = divmod(total_ms, 1000)
-    micros = millis * 1000
     hours, rem = divmod(secs_int, 3600)
     minutes, seconds = divmod(rem, 60)
 
@@ -379,7 +411,7 @@ class _SheetData:
 
 def _parse_cell_token(
     cell_elem: ET.Element,
-    xf_date_kinds: list[str | None],
+    xf_date_kinds: list[_DateStyle | None],
     *,
     date1904: bool,
 ) -> _CellToken | None:
@@ -437,9 +469,15 @@ def _parse_cell_token(
         except ValueError:
             s_idx = -1
         if 0 <= s_idx < len(xf_date_kinds):
-            date_kind = xf_date_kinds[s_idx]
-            if date_kind is not None:
-                return _format_excel_serial(num, date_kind, date1904=date1904)
+            date_style = xf_date_kinds[s_idx]
+            if date_style is not None:
+                date_kind, frac_secs = date_style
+                return _format_excel_serial(
+                    num,
+                    date_kind,
+                    date1904=date1904,
+                    fractional_seconds=frac_secs,
+                )
 
     return _format_cell(num)
 
@@ -489,7 +527,7 @@ def _read_sheet(
     row_cap: int | None,
     col_cap: int,
     stop_at_cap: bool,
-    xf_date_kinds: list[str | None],
+    xf_date_kinds: list[_DateStyle | None],
     date1904: bool,
     needed_sst: set[int],
     sst_ref_counts: dict[int, int],

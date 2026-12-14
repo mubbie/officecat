@@ -704,9 +704,48 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     assert _format_excel_serial(0.0, "time", date1904=True) == "00:00:00"
     assert _format_excel_serial(0.5, "time", date1904=True) == "12:00:00"
 
-    # Millisecond rounding matches Excel/calamine
+    # Whole-second rounding when format has no fractional seconds, millisecond
+    # rounding only when the format requests fractional seconds (.0 / .000),
+    # and clean midnight carry across date/time boundaries.
+    assert (
+        _format_excel_serial(0.64604166, "time", date1904=False)
+        == "15:30:18"
+    )
+    assert (
+        _format_excel_serial(
+            0.64604166, "time", date1904=False, fractional_seconds=True
+        )
+        == "15:30:17.999000"
+    )
+    assert (
+        _format_excel_serial(0.999999999, "time", date1904=False)
+        == "00:00:00"
+    )
+    assert (
+        _format_excel_serial(
+            0.999999999, "time", date1904=False, fractional_seconds=True
+        )
+        == "00:00:00"
+    )
+    assert (
+        _format_excel_serial(45306.999999999, "datetime", date1904=False)
+        == "2024-01-16T00:00:00"
+    )
+    assert (
+        _format_excel_serial(45306.999999999, "date", date1904=False)
+        == "2024-01-16"
+    )
     assert (
         _format_excel_serial(45306.123456789, "datetime", date1904=False)
+        == "2024-01-15T02:57:47"
+    )
+    assert (
+        _format_excel_serial(
+            45306.123456789,
+            "datetime",
+            date1904=False,
+            fractional_seconds=True,
+        )
         == "2024-01-15T02:57:46.667000"
     )
 
@@ -748,15 +787,19 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
         zf.writestr(
             "xl/styles.xml",
             f'<styleSheet xmlns="{xl_ns}">'
-            '<numFmts count="2">'
+            '<numFmts count="4">'
             '<numFmt numFmtId="166" formatCode="mmm"/>'
             '<numFmt numFmtId="27" formatCode="General"/>'
+            '<numFmt numFmtId="167" formatCode="h:mm:ss\\ AM/PM"/>'
+            '<numFmt numFmtId="168" formatCode="hh:mm:ss.000"/>'
             "</numFmts>"
-            '<cellXfs count="4">'
+            '<cellXfs count="6">'
             '<xf numFmtId="0"/>'
             '<xf numFmtId="166"/>'
             '<xf numFmtId="14"/>'
             '<xf numFmtId="27"/>'
+            '<xf numFmtId="167"/>'
+            '<xf numFmtId="168"/>'
             "</cellXfs></styleSheet>",
         )
         zf.writestr(
@@ -767,17 +810,26 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
             '<c r="B1" t="inlineStr"><is><t>SubDay</t></is></c>'
             '<c r="C1" t="inlineStr"><is><t>Leap60</t></is></c>'
             '<c r="D1" t="inlineStr"><is><t>Override</t></is></c>'
+            '<c r="E1" t="inlineStr"><is><t>TimeSec</t></is></c>'
+            '<c r="F1" t="inlineStr"><is><t>TimeMs</t></is></c>'
+            '<c r="G1" t="inlineStr"><is><t>Carry</t></is></c>'
             "</row>"
             '<row r="2">'
             '<c r="A2" s="1"><v>45000</v></c>'
             '<c r="B2" s="2"><v>0.5</v></c>'
             '<c r="C2" s="2"><v>60</v></c>'
             '<c r="D2" s="3"><v>45000</v></c>'
+            '<c r="E2" s="4"><v>0.64604166</v></c>'
+            '<c r="F2" s="5"><v>0.64604166</v></c>'
+            '<c r="G2" s="4"><v>0.999999999</v></c>'
             "</row></sheetData></worksheet>",
         )
 
     md = convert(p)
-    assert "| 2023-03-15 | 12:00:00 | 1900-02-29 | 45000 |" in md
+    assert (
+        "| 2023-03-15 | 12:00:00 | 1900-02-29 | 45000 | 15:30:18 "
+        "| 15:30:17.999000 | 00:00:00 |" in md
+    )
 
 
 def test_xlsx_escaped_surrogate_pairs_and_lone_surrogates(tmp_path: Path) -> None:

@@ -163,3 +163,140 @@ def test_cli_update_distinguishes_upgraded_vs_up_to_date(
         code, _, err = _run_cli(["update"], monkeypatch, capsys)
     assert code == 0
     assert f"Already up to date ({__version__})." in err
+
+
+def test_cli_update_timeout_missing_pip_and_rich_brackets(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Timeout should exit cleanly with code 1
+    with patch(
+        "subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd=["pip"], timeout=120),
+    ):
+        code, _, err = _run_cli(["update"], monkeypatch, capsys)
+    assert code == 1
+    assert "timed out" in err.lower()
+
+    # Missing pip + Rich brackets in stderr should not crash and should print hint
+    pip_missing = subprocess.CompletedProcess(
+        args=[],
+        returncode=1,
+        stdout="",
+        stderr="[notice] /usr/bin/python: No module named pip [/]",
+    )
+    with patch("subprocess.run", return_value=pip_missing):
+        code, _, err = _run_cli(["update"], monkeypatch, capsys)
+    assert code == 1
+    assert "No module named pip" in err
+    assert "uv tool upgrade" in err
+
+
+def test_cli_json_valid_for_every_supported_format(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in (
+        "sample.csv",
+        "sample.tsv",
+        "sample.xlsx",
+        "sample.docx",
+        "sample.pptx",
+        "empty.docx",
+        "empty.pptx",
+        "empty.xlsx",
+    ):
+        target = str(FIXTURES / name)
+        code, out, _ = _run_cli([target, "--json"], monkeypatch, capsys)
+        assert code == 0, f"{name} failed"
+        payload = json.loads(out)
+        assert payload["source"] == target
+        assert isinstance(payload["markdown"], str)
+
+
+def test_non_utf8_stdout_never_crashes_plain_rich_or_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from officecat.renderers import json_ as _json
+    from officecat.renderers import plain as _plain
+    from officecat.renderers import rich as _rich
+
+    uni_md = "# 日本語 مرحبا 🐱\n\n| Col | Val |\n| --- | --- |\n| CJK | 中文 |\n"
+
+    for enc in ("ascii", "cp1252"):
+        for fn in (
+            lambda: _plain.render(uni_md),
+            lambda: _plain.render_stream(iter(uni_md.splitlines())),
+            lambda: _rich.render(uni_md),
+            lambda: _json.render("demo.docx", uni_md),
+        ):
+            raw = io.BytesIO()
+            wrapper = io.TextIOWrapper(raw, encoding=enc, errors="strict")
+            monkeypatch.setattr(sys, "stdout", wrapper)
+            fn()
+            wrapper.flush()
+            assert len(raw.getvalue()) > 0
+
+
+def test_cli_broken_pipe_exits_zero_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = str(FIXTURES / "sample.csv")
+    monkeypatch.setattr(sys, "argv", ["officecat", sample, "--plain"])
+    with patch(
+        "officecat.renderers.plain.render_stream", side_effect=BrokenPipeError
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli_entry()
+    assert exc.value.code == 0
+
+
+def test_cli_tui_guardrail_caps_large_csv_without_loading_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    big_csv = tmp_path / "big.csv"
+    lines = ["id,val"] + [f"{i},row{i}" for i in range(2500)]
+    big_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    captured: dict[str, str] = {}
+
+    def _fake_run(self) -> None:
+        captured["markdown"] = self._markdown
+
+    monkeypatch.setattr(sys, "argv", ["officecat", str(big_csv), "--tui", "--all"])
+    with patch("officecat.tui.app.OfficeCatApp.run", _fake_run):
+        cli_entry()
+
+    md = captured["markdown"]
+    assert "TUI limited to first 1000 lines." in md
+    assert len(md.splitlines()) <= 1005
+
+
+def test_cli_double_dash_and_equals_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dash_file = tmp_path / "-weird.csv"
+    dash_file.write_text("A,B\n1,2\n3,4\n", encoding="utf-8")
+    code, out, _ = _run_cli(
+        ["--plain", "--head=3", "--", str(dash_file)], monkeypatch, capsys
+    )
+    assert code == 0
+    assert len(out.splitlines()) == 3
+    assert "| 1 | 2 |" in out
+
+
+def test_cli_fast_path_rejects_non_ascii_digits_like_typer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from officecat.cli import _try_fast_view
+
+    sample = str(FIXTURES / "sample.csv")
+    # Arabic-Indic '٥' and fullwidth '５' must not be accepted on the fast path
+    for digit in ("\u0665", "\uff15"):
+        assert _try_fast_view([sample, "--plain", "--head", digit]) is False
+        code, _, _ = _run_cli(
+            [sample, "--plain", "--head", digit], monkeypatch, capsys
+        )
+        assert code == 2

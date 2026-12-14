@@ -33,3 +33,11 @@ def test_tui_scroll_and_quit() -> None:
             await pilot.press("q")
 
     asyncio.run(_run())
+
+
+def test_tui_sanitizes_ansi_in_source_title() -> None:
+    app = OfficeCatApp(source="evil\x1b]0;PWN\x07\rname.docx", markdown="Hello")
+    assert "\x1b" not in app.title
+    assert "\r" not in app.title
+    assert "PWN" not in app.title
+    assert "evil name.docx" in app.title

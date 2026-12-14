@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 from enum import Enum
 from pathlib import Path
 
@@ -36,22 +35,28 @@ def detect_format(path: Path) -> FileFormat:
     ext = path.suffix.lower()
 
     if ext in LEGACY_FORMATS:
+        from officecat.readers._errors import safe_stderr
+        from officecat.readers._sanitize import sanitize_inline
+
         target = LEGACY_FORMATS[ext]
-        print(
+        safe_name = sanitize_inline(path.name)
+        safe_stderr(
             f"Error: Legacy binary format ({ext}) is not supported.\n"
             f"Convert to .{target} using LibreOffice: "
-            f"libreoffice --headless --convert-to {target} {path.name}\n"
-            f"Or use specialized tools like antiword or catdoc.",
-            file=sys.stderr,
+            f"libreoffice --headless --convert-to {target} {safe_name}\n"
+            f"Or use specialized tools like antiword or catdoc."
         )
         raise SystemExit(2)
 
     fmt = EXTENSION_MAP.get(ext)
     if fmt is None:
-        print(
-            f"Error: Unsupported file type '{ext}'. "
-            f"Supported: {SUPPORTED_EXTENSIONS}",
-            file=sys.stderr,
+        from officecat.readers._errors import safe_stderr
+        from officecat.readers._sanitize import sanitize_inline
+
+        safe_ext = sanitize_inline(ext)
+        safe_stderr(
+            f"Error: Unsupported file type '{safe_ext}'. "
+            f"Supported: {SUPPORTED_EXTENSIONS}"
         )
         raise SystemExit(2)
 

@@ -62,8 +62,8 @@ Files must be local. OneDrive/SharePoint files that are "cloud-only" (not synced
 | `--head N` | `-n N` | Show first N lines |
 | `--sheet S` | `-s S` | Select sheet by name or 1-based index (xlsx only) |
 | `--slide N` | | Show only slide N (pptx only) |
-| `--headers N` | `-h N` | Promote row N as headers (xlsx/csv, default: 1, 0 to disable) |
-| `--all` | `-a` | Disable the default 500-row cap |
+| `--headers N` | `-h N` | Use physical row N as headers and skip rows above N as preamble (xlsx/csv, default: 1, 0 to disable) |
+| `--all` | `-a` | Disable the default 500-row cap and raise the column cap to 16,384 |
 | `--version` | `-v` | Show version |
 
 ### TUI Key Bindings
@@ -121,10 +121,21 @@ Legacy binary formats (`.doc`, `.ppt`, `.xls`) show a conversion hint.
 - PPTX grouped shapes and embedded tables show as placeholders.
 - PPTX charts and SmartArt are not extracted.
 - XLSX formulas show cached/computed values, not formula strings.
-- Large spreadsheets are capped at 500 rows by default. Use `--all` to show everything.
-- TUI enforces a 1000-line cap with `--all` for performance. Use `--plain` for full output.
+- Large spreadsheets and CSV/TSV files are capped at 500 rows and 256 columns by default; total row counting stops at 10,000 rows (shown as `10,000+` when more data rows exist), and XLSX default previews stop after 10,000 consecutive blank XML rows with a notice to keep previews fast. Use `--all` to stream all rows (column cap rises to 16,384; XLSX output is bounded at 10,000,000 cells and 256 MiB of rendered output or shared-string expansion).
+- In XLSX sheets, rows past Excel's 1,048,576-row limit are ignored, and interior runs of more than 10 consecutive blank rows are collapsed into a single `*... (N blank rows omitted) ...*` marker row.
+- TUI enforces a 1000-line cap on spreadsheets with `--all` (and 2000 lines on large documents) for performance. Use `--plain` for full output.
 - No decryption of password-protected files.
 - Legacy binary formats (.doc, .ppt, .xls) are not supported.
+
+## Changes in the next release
+
+- `--headers N` now skips rows `1..N-1` as preamble (counting physical rows from the first used row in both XLSX and CSV/TSV) rather than placing them below the header, and prints an explicit notice when `N` is beyond the last row of data.
+- Default tabular previews cap width at 256 columns (16,384 with `--all`), stop counting rows past 10,000 rows (`10,000+` when more data rows exist), and stop scanning XLSX sheets after 10,000 consecutive blank XML rows with a `*Stopped after 10,000 consecutive blank rows; use --all to see later rows.*` notice; `--plain --all` streams CSV/TSV in constant memory without dropping wider later rows and streams XLSX output in bounded memory.
+- XLSX reader clamps rows at Excel's 1,048,576-row limit, collapses interior blank runs longer than 10 rows into `*... (N blank rows omitted) ...*`, formats 1904 serial 0 dates as `1904-01-01` (keeping time-only formats time-only), rounds times to whole seconds unless the number format requests fractional seconds (matching the format's fractional-second digit count), renders formula error cells (e.g. `#DIV/0!`), and drops the shared-string ratio heuristic in favor of an absolute 256 MiB output/expansion budget.
+- CSV/TSV encoding detection handles UTF-32/UTF-16/UTF-8 BOMs, decodes UTF-8 and mostly-UTF-8 files with per-line `cp1252` fallback (leaving valid UTF-8 lines intact and stripping UTF-8 BOMs even on fallback), and tightens Shift-JIS/GBK/EUC-KR/`cp1250` detection so Western European `cp1252` files with stray bytes are not misdecoded.
+- OOXML archive safety guards bound ZIP entries (25,000), XML part sizes (100 MiB non-streamed / 4 GiB streamed XLSX / 512 MiB total non-streamed), decompression ratios above 10 MiB (100x non-streamed XML, 350x `word/document.xml`, 1,000x streamed XLSX XML), XML token spans (2 MiB between `<`), whole-tree element counts (500,000 per part), streamed unknown/skipped element counts (1,000,000), row/shared-string element counts (500,000 / 100,000), Word element counts (4,000,000 per top-level table / 500,000 per paragraph), and nesting depth (128 XML / 16 Word tables), while tolerating ZIP local/central filename mismatches with strict local-flag, central-directory-bound, declared-size, total-budget, and deflate-EOF CRC-32 checks.
+- Terminal escape sequences and unsafe control characters are stripped before rendering; unreadable/corrupt files, binary files misnamed as `.csv`/`.tsv`, misnamed archives, encrypted files, and safety-rejected archives (DTDs/XXE, zip/ratio/size/element/nesting bombs, output-size bombs) exit with code `3`.
+- DOCX text boxes and content controls are extracted as separate blocks, and PPTX embedded videos, audio, and generic media show `[Video: ...]`, `[Audio: ...]`, or `[Media: ...]` placeholders.
 
 ## License
 

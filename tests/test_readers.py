@@ -120,6 +120,163 @@ def test_csv_legacy_encodings_not_rejected_as_binary(tmp_path: Path) -> None:
     assert "| jméno | město | poznámka |" in md_1250
     assert "| Šťastný | Ústí nad Labem | ťuk Ťukov |" in md_1250
 
+    # Kana-only Shift-JIS (no bytes undefined in cp1252)
+    kana = tmp_path / "ja_kana.csv"
+    kana.write_bytes("こんにちは,ありがとう\r\nさようなら,おはよう\r\n".encode("cp932"))
+    md_kana = convert(kana)
+    assert "| こんにちは | ありがとう |" in md_kana
+    assert "| さようなら | おはよう |" in md_kana
+
+    # Simplified Chinese GBK / GB18030
+    gbk = tmp_path / "zh_gbk.csv"
+    gbk.write_bytes(
+        "姓名,城市,金额\r\n张伟,北京,1000\r\n王芳,上海,2500\r\n".encode("gb18030")
+    )
+    md_gbk = convert(gbk)
+    assert "| 姓名 | 城市 | 金额 |" in md_gbk
+    assert "| 张伟 | 北京 | 1000 |" in md_gbk
+
+    # Korean EUC-KR / CP949
+    euckr = tmp_path / "ko_euckr.csv"
+    euckr.write_bytes(
+        "이름,도시,금액\r\n김민준,서울,1000\r\n이서연,부산,2500\r\n".encode("cp949")
+    )
+    md_kr = convert(euckr)
+    assert "| 이름 | 도시 | 금액 |" in md_kr
+    assert "| 김민준 | 서울 | 1000 |" in md_kr
+
+    # Polish cp1250 with frequent distinctive letters (ł, ś, ź, ę)
+    pl1250 = tmp_path / "pl_cp1250.csv"
+    pl1250.write_bytes(
+        (
+            "Imię,Miasto,Kwota\r\n"
+            "Łukasz Wiśniewski,Łódź,1000\r\n"
+            "Małgorzata Żółć,Gdańsk,300\r\n"
+        ).encode("cp1250")
+    )
+    md_pl = convert(pl1250)
+    assert "| Imię | Miasto | Kwota |" in md_pl
+    assert "| Łukasz Wiśniewski | Łódź | 1000 |" in md_pl
+
+
+def test_csv_western_cp1252_stray_bytes_and_per_line_utf8_fallback(
+    tmp_path: Path,
+) -> None:
+    # 1. Western European cp1252 / latin-1 + short ambiguous samples stay cp1252
+    western_samples = [
+        (
+            "fr.csv",
+            "Name;City;Amount;Note\r\nFrançois Dupré;Besançon;€50;“Premium”\r\n",
+        ),
+        (
+            "de.csv",
+            "Name;City;Amount;Note\r\nJürgen Größ;München;£20;Straße – ok\r\n",
+        ),
+        (
+            "es.csv",
+            "Name,City,Amount,Note\r\nJosé Núñez,Málaga,€10,Señor Niño\r\n",
+        ),
+        (
+            "pt.csv",
+            "Name,City,Amount,Note\r\nJoão Gonçalves,São Paulo,€15,Conceição\r\n",
+        ),
+        (
+            "no.csv",
+            "Name,City,Amount,Note\r\nSøren Kjærgaard,Århus,¥30,Øystein Ægir\r\n",
+        ),
+        ("oe.csv", "Word,Gloss\r\nCœur,être\r\nœuvre,fenêtre\r\nsœur,bœuf\r\n"),
+        ("s0.csv", "Müller,Köln\n"),
+        ("s1.csv", "Café,Crème\n"),
+        ("s2.csv", "Señor,Niño\n"),
+        ("s3.csv", "Ærø,Øl\n"),
+        ("s4.csv", "naïve,façade\n"),
+        ("s5.csv", "Straße,Größe\n"),
+        ("s6.csv", "élève,école\n"),
+        ("s7.csv", "Ü,Ö,Ä\n"),
+        ("s8.csv", "Größe;Gewicht\r\n1;2\r\n"),
+        ("s9.csv", "Éric,Noël\n"),
+    ]
+    for fname, text in western_samples:
+        p = tmp_path / fname
+        p.write_bytes(text.encode("cp1252"))
+        md = convert(p)
+        first_cell = text.splitlines()[0].split(";" if ";" in text else ",")[0]
+        assert first_cell in md, f"misdecoded {fname}: {md!r}"
+
+    # 2. Stray undefined cp1252 bytes (0x81, 0x8D, 0x9D) stay on cp1252 with
+    # replacement rather than switching to cp1250 mojibake.
+    for stray_hex, raw in (
+        (
+            "9d",
+            b"Name,City,Note\r\nFran\xe7ois,Besan\xe7on,Cr\xe8me br\xfbl\xe9e\r\n"
+            b"Quote\x9d,x,y\r\n",
+        ),
+        (
+            "81",
+            b"Name,City,Note\r\nFran\xe7ois,Besan\xe7on,Cr\xe8me br\xfbl\xe9e\r\n"
+            b"Stray\x81,x,y\r\n",
+        ),
+        (
+            "8d",
+            b"Gr\xf6\xdfe,L\xe4nge\r\n\xfcber,\xc4rger\r\nWei\xdf\x8d,x\r\n",
+        ),
+    ):
+        p = tmp_path / f"stray_{stray_hex}.csv"
+        p.write_bytes(raw)
+        md = convert(p)
+        if stray_hex == "8d":
+            assert "| Größe | Länge |" in md
+            assert "| über | Ärger |" in md
+            assert "| Weiß\ufffd | x |" in md
+        else:
+            assert "| François | Besançon | Crème brûlée |" in md
+            assert "Crčme" not in md
+
+    # 3. Mostly-UTF-8 CSV with an early cp1252 line decodes UTF-8 lines cleanly
+    # and falls back to cp1252 only for the offending line.
+    mixed = tmp_path / "mixed_early.csv"
+    rows_utf8 = ["Name,Comment"] + [
+        f"Row {i},\u201cGreat\u201d service \u2013 thanks" for i in range(20)
+    ]
+    raw_mixed = (
+        ("\r\n".join(rows_utf8[:10]) + "\r\n").encode("utf-8")
+        + b"Jos\xe9,caf\xe9\r\n"
+        + ("\r\n".join(rows_utf8[10:]) + "\r\n").encode("utf-8")
+    )
+    mixed.write_bytes(raw_mixed)
+    md_mixed = convert(mixed)
+    assert "| Row 0 | \u201cGreat\u201d service \u2013 thanks |" in md_mixed
+    assert "| José | café |" in md_mixed
+    assert "| Row 19 | \u201cGreat\u201d service \u2013 thanks |" in md_mixed
+    assert "â€" not in md_mixed
+
+    # 4. Default view and --all agree on a mostly-UTF-8 CSV with a late cp1252
+    # byte, and UTF-8 BOM is stripped even when line 1 or a later line falls back.
+    late = tmp_path / "late_mixed.csv"
+    pre_lines = ["name,city"] + [f"r{i},Köln" for i in range(600)]
+    pre = ("\r\n".join(pre_lines) + "\r\n").encode("utf-8")
+    post = (
+        b"late,Z\xfcrich\r\n"
+        + ("\r\n".join(f"s{i},München" for i in range(20)) + "\r\n").encode("utf-8")
+    )
+    late.write_bytes(b"\xef\xbb\xbf" + pre + post)
+    md_def = convert(late)
+    md_all = convert(late, show_all=True)
+    def_rows = [ln for ln in md_def.splitlines() if ln.startswith("| ")]
+    all_rows = [ln for ln in md_all.splitlines() if ln.startswith("| ")]
+    assert def_rows == all_rows[: len(def_rows)]
+    assert def_rows[0] == "| name | city |"
+    assert "| late | Zürich |" in md_all
+    assert "| s19 | München |" in md_all
+
+    # UTF-8 BOM followed directly by cp1252 on line 1 must still strip the BOM.
+    bom_fb = tmp_path / "bom_line1_cp1252.csv"
+    bom_fb.write_bytes(b"\xef\xbb\xbfCaf\xe9,Price\r\n1,\x805\r\n")
+    md_bom = convert(bom_fb)
+    assert md_bom.splitlines()[0] == "| Café | Price |"
+    assert "ï»¿" not in md_bom
+    assert "| 1 | €5 |" in md_bom
+
 
 def test_xlsx_fixture_and_sheet_selection() -> None:
     md_all = convert(FIXTURES / "sample.xlsx")

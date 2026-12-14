@@ -18,16 +18,14 @@ MAX_COL_CAP = 16_384
 ROW_COUNT_SCAN_LIMIT = 10_000
 _STREAM_LOOKAHEAD = 500
 _PROBE_BYTES = 8192
-_DECODE_CHUNK_BYTES = 16_384
+_DECODE_CHUNK_BYTES = 65_536
 _MAX_LINE_CHARS = 32 * 1024 * 1024
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
+_BYTE_LINE_BREAK_RE = re.compile(rb"\r\n|\n|\r")
 
-_LEGACY_FALLBACK_ENCODINGS: tuple[str, ...] = (
-    "cp932",
-    "cp1250",
-    "gb18030",
-    "cp949",
-)
+_CP1250_DISTINCT_CHARS = frozenset("šśťžźłąęŠŚŤŽŹŁĄĘ")
+_CP1250_STRONG_CHARS = frozenset("šśťžźłąŠŚŤŽŹŁĄ")
+_CP1250_CONTEXT_CHARS = frozenset("ŁĄłą")
 
 _BINARY_MAGICS: tuple[bytes, ...] = (
     b"PK\x03\x04",
@@ -55,10 +53,10 @@ class _BinaryFileError(Exception):
     """Raised when a file with a CSV/TSV extension contains binary data."""
 
 
-def _decodes_strict(
+def _decode_strict_prefix(
     sample: bytes, encoding: str, *, allow_tail_trim: bool
-) -> bool:
-    """Return True if `sample` decodes cleanly in `encoding`."""
+) -> str | None:
+    """Return decoded string if `sample` decodes cleanly in `encoding`, else None."""
     max_trim = 4 if allow_tail_trim else 1
     n = len(sample)
     for trim in range(max_trim):
@@ -66,17 +64,198 @@ def _decodes_strict(
         if end <= 0:
             break
         try:
-            sample[:end].decode(encoding, errors="strict")
-            return True
+            return sample[:end].decode(encoding, errors="strict")
         except UnicodeDecodeError:
             continue
-    return False
+    return None
+
+
+def _decodes_strict(
+    sample: bytes, encoding: str, *, allow_tail_trim: bool
+) -> bool:
+    """Return True if `sample` decodes cleanly in `encoding`."""
+    return (
+        _decode_strict_prefix(sample, encoding, allow_tail_trim=allow_tail_trim)
+        is not None
+    )
+
+
+def _is_mostly_utf8(sample: bytes, *, allow_tail_trim: bool) -> bool:
+    """Return True if high bytes in `sample` overwhelmingly form valid UTF-8."""
+    data = sample
+    if allow_tail_trim and len(data) >= 4:
+        # Ignore an incomplete UTF-8 sequence split at the probe boundary.
+        trim = 0
+        while trim < 3 and len(data) - trim > 0 and (data[-1 - trim] & 0xC0) == 0x80:
+            trim += 1
+        if len(data) - trim > 0 and data[-1 - trim] >= 0xC0:
+            trim += 1
+        if 0 < trim <= 3:
+            data = data[:-trim]
+
+    decoded = data.decode("utf-8", errors="surrogateescape")
+    valid_seqs = 0
+    valid_bytes = 0
+    invalid_hi = 0
+    for ch in decoded:
+        cp = ord(ch)
+        if cp < 0x80:
+            continue
+        if 0xDC80 <= cp <= 0xDCFF:
+            invalid_hi += 1
+        else:
+            valid_seqs += 1
+            if cp < 0x800:
+                valid_bytes += 2
+            elif cp < 0x10000:
+                valid_bytes += 3
+            else:
+                valid_bytes += 4
+    total_hi = valid_bytes + invalid_hi
+    if valid_seqs < 2 or total_hi == 0:
+        return False
+    return (valid_bytes / total_hi) >= 0.80
+
+
+def _is_cjk_codepoint(cp: int) -> bool:
+    return (
+        0x3000 <= cp <= 0x30FF
+        or 0x3130 <= cp <= 0x318F
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xAC00 <= cp <= 0xD7AF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF00 <= cp <= 0xFFEF
+    )
+
+
+def _detect_cjk_encoding(sample: bytes, *, allow_tail_trim: bool) -> str | None:
+    """Pick a CJK codec only when high bytes overwhelmingly form valid pairs."""
+    hi_total = sum(1 for b in sample if b >= 0x80)
+    if hi_total < 6:
+        return None
+
+    # 1. Shift-JIS (cp932): primary leads 0x81-0x9F (kana, punct, JIS level-1
+    # kanji) distinguish real Japanese from Western Latin-1 (0xC0-0xFF).
+    sjis = _decode_strict_prefix(sample, "cp932", allow_tail_trim=allow_tail_trim)
+    if sjis is not None:
+        mb_pairs = 0
+        primary_leads = 0
+        kana_count = 0
+        hi_in_cjk = 0
+        for ch in sjis:
+            cp = ord(ch)
+            if cp < 0x80:
+                continue
+            enc_b = ch.encode("cp932")
+            if len(enc_b) == 2 and _is_cjk_codepoint(cp):
+                mb_pairs += 1
+                hi_in_cjk += 1 + (1 if enc_b[1] >= 0x80 else 0)
+                if 0x81 <= enc_b[0] <= 0x9F:
+                    primary_leads += 1
+                if 0x3040 <= cp <= 0x30FF:
+                    kana_count += 1
+        if (
+            mb_pairs >= 4
+            and (hi_in_cjk / hi_total) >= 0.90
+            and (kana_count >= 2 or (primary_leads / mb_pairs) >= 0.70)
+        ):
+            return "cp932"
+
+    # 2. EUC-KR / CP949: standard KS X 1001 Hangul uses high+high pairs
+    # (0xB0-0xC8 + 0xA1-0xFE), separating Korean from Western and Chinese.
+    kr = _decode_strict_prefix(sample, "cp949", allow_tail_trim=allow_tail_trim)
+    if kr is not None:
+        hi_hi_pairs = 0
+        hangul_pairs = 0
+        hi_in_hi_hi = 0
+        for ch in kr:
+            cp = ord(ch)
+            if cp < 0x80:
+                continue
+            enc_b = ch.encode("cp949")
+            if len(enc_b) == 2 and enc_b[0] >= 0xA1 and enc_b[1] >= 0xA1:
+                if _is_cjk_codepoint(cp):
+                    hi_hi_pairs += 1
+                    hi_in_hi_hi += 2
+                    if 0xAC00 <= cp <= 0xD7AF and 0xB0 <= enc_b[0] <= 0xC8:
+                        hangul_pairs += 1
+        if (
+            hi_hi_pairs >= 4
+            and (hi_in_hi_hi / hi_total) >= 0.90
+            and (hangul_pairs / hi_hi_pairs) >= 0.70
+        ):
+            return "cp949"
+
+    # 3. GBK / GB18030: standard GB2312/GBK uses high+high pairs
+    # (0xA1-0xF7 + 0xA1-0xFE), preventing Western accented + ASCII pairs from
+    # being misread as CJK.
+    gb = _decode_strict_prefix(sample, "gb18030", allow_tail_trim=allow_tail_trim)
+    if gb is not None:
+        hi_hi_pairs = 0
+        hi_in_hi_hi = 0
+        for ch in gb:
+            cp = ord(ch)
+            if cp < 0x80:
+                continue
+            enc_b = ch.encode("gb18030")
+            if (
+                len(enc_b) == 2
+                and 0xA1 <= enc_b[0] <= 0xF7
+                and enc_b[1] >= 0xA1
+                and _is_cjk_codepoint(cp)
+            ):
+                hi_hi_pairs += 1
+                hi_in_hi_hi += 2
+        if hi_hi_pairs >= 4 and (hi_in_hi_hi / hi_total) >= 0.90:
+            return "gb18030"
+
+    return None
+
+
+def _is_likely_cp1250(sample: bytes) -> bool:
+    """Return True only when sample decodes cleanly as cp1250 and distinctive
+    Central European letters (š ś ť ž ź ł ą ę) are frequent.
+    """
+    text = _decode_strict_prefix(sample, "cp1250", allow_tail_trim=False)
+    if text is None:
+        return False
+    hi_total = sum(1 for b in sample if b >= 0x80)
+    if hi_total < 4:
+        return False
+
+    distinct_count = 0
+    strong_count = 0
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if ch not in _CP1250_DISTINCT_CHARS:
+            continue
+        # Exclude French 'œu' (0x9C/0x8C + u/U) from counting as Polish 'ś'/'Ś'.
+        if ch in ("ś", "Ś") and idx + 1 < n and text[idx + 1] in ("u", "U"):
+            continue
+        # Currency/superscript bytes in cp1252 (£ ¥ ³ ¹) only count as cp1250
+        # letters (Ł Ą ł ą) when embedded in alphabetic text, not before digits.
+        if ch in _CP1250_CONTEXT_CHARS:
+            prev_alpha = idx > 0 and text[idx - 1].isalpha()
+            next_alpha = idx + 1 < n and text[idx + 1].isalpha()
+            next_digit = idx + 1 < n and text[idx + 1].isdigit()
+            if next_digit or not (prev_alpha or next_alpha):
+                continue
+        distinct_count += 1
+        if ch in _CP1250_STRONG_CHARS:
+            strong_count += 1
+
+    return (
+        distinct_count >= 3
+        and strong_count >= 2
+        and (distinct_count / hi_total) >= 0.25
+    )
 
 
 def _detect_encodings(path: Path) -> list[str] | None:
     """Inspect initial bytes to reject binary files and choose encodings.
 
-    Returns None for an empty (0-byte) file, or a list of candidate encodings.
+    Returns None for an empty (0-byte) file, or [primary] / [primary, fallback].
     Raises _BinaryFileError if the file appears to be binary.
     """
     with path.open("rb") as f:
@@ -121,29 +300,37 @@ def _detect_encodings(path: Path) -> list[str] | None:
             raise _BinaryFileError("Excessive control bytes")
         return ["utf-8-sig", "cp1252"]
 
-    # Non-UTF-8 text (cp1252, Shift-JIS, cp1250, GBK, EUC-KR, ...):
-    # reject genuine binary control noise, never undefined cp1252 high bytes.
+    # Non-UTF-8 text (mixed UTF-8/cp1252, cp1252, Shift-JIS, GBK, EUC-KR,
+    # cp1250): reject genuine binary control noise.
     if (bad_ctrl / n) > 0.02:
         raise _BinaryFileError("Binary control bytes detected")
 
-    if _decodes_strict(sample, "cp1252", allow_tail_trim=False):
-        return ["cp1252"]
+    # Mostly-UTF-8 file with stray cp1252 bytes: decode per-line as UTF-8 with
+    # cp1252 fallback for offending lines only.
+    if _is_mostly_utf8(sample, allow_tail_trim=allow_trim):
+        return ["utf-8-sig", "cp1252"]
 
-    for enc in _LEGACY_FALLBACK_ENCODINGS:
-        if _decodes_strict(sample, enc, allow_tail_trim=allow_trim):
-            return [enc, "cp1252"]
+    cjk = _detect_cjk_encoding(sample, allow_tail_trim=allow_trim)
+    if cjk is not None:
+        return [cjk, "cp1252"]
 
+    if _is_likely_cp1250(sample):
+        return ["cp1250", "cp1252"]
+
+    # Default to cp1252 (with errors="replace" on rare undefined bytes).
     return ["cp1252"]
 
 
 class _FallbackLineReader:
-    """Line-oriented reader with incremental fallback decoding for CSV streams.
+    """Line-oriented reader with per-line fallback decoding for CSV streams.
 
-    Reads raw bytes in chunks and splits lines with `newline=""` semantics
-    (preserving `\\r\\n`, `\\n`, `\\r` for `csv.reader`). If `primary` hits a
-    `UnicodeDecodeError` mid-stream, switches cleanly to `fallback` (with
-    `errors="replace"`) once output has started or while all prior bytes were
-    pure ASCII.
+    For ASCII-compatible encodings (UTF-8, cp1252, cp932, gb18030, cp949,
+    cp1250), splits lines on raw bytes with `newline=""` semantics (preserving
+    `\\r\\n`, `\\n`, `\\r` for `csv.reader`) and decodes each line independently
+    with `primary`, falling back to `fallback` (with `errors="replace"`) for
+    that line only. Leading UTF-8 BOMs are stripped before decoding so they
+    never leak onto the fallback path. For UTF-16/UTF-32 (BOM-detected), uses
+    incremental text decoding.
     """
 
     def __init__(
@@ -155,100 +342,179 @@ class _FallbackLineReader:
     ) -> None:
         self._raw = raw
         self._primary = primary
-        self._primary_slice_enc = (
-            "utf-8" if primary.lower() == "utf-8-sig" else primary
+        self._primary_lower = primary.lower()
+        self._primary_enc = (
+            "utf-8" if self._primary_lower == "utf-8-sig" else primary
         )
+        self._strip_utf8_bom = self._primary_lower in ("utf-8-sig", "utf-8")
+        self._is_wide_utf = self._primary_lower in ("utf-16", "utf-32")
         self._fallback = fallback
-        self.allow_midstream_fallback = False
         self._reset_state()
 
     def _reset_state(self) -> None:
-        mode = "strict" if self._fallback is not None else "replace"
-        self._decoder = codecs.getincrementaldecoder(self._primary)(mode)
-        self._using_fallback = False
-        self._saw_non_ascii = False
-        self._buf = ""
         self._eof = False
+        self._at_start = True
+        if self._is_wide_utf:
+            self._decoder: codecs.IncrementalDecoder | None = (
+                codecs.getincrementaldecoder(self._primary)("replace")
+            )
+            self._text_buf = ""
+            self._text_pos = 0
+            self._byte_buf = b""
+            self._byte_pos = 0
+        else:
+            self._decoder = None
+            self._text_buf = ""
+            self._text_pos = 0
+            self._byte_buf = b""
+            self._byte_pos = 0
 
     def reset(self) -> None:
         self._raw.seek(0)
         self._reset_state()
 
-    def _read_decoded_chunk(self) -> str:
+    def _read_raw_chunk(self) -> bytes:
         if self._eof:
+            return b""
+        chunk = self._raw.read(_DECODE_CHUNK_BYTES)
+        if not chunk:
+            self._eof = True
+            return b""
+        if self._at_start:
+            self._at_start = False
+            if self._strip_utf8_bom and chunk.startswith(b"\xef\xbb\xbf"):
+                chunk = chunk[3:]
+        return chunk
+
+    def _decode_raw_line(self, raw_line: bytes) -> str:
+        try:
+            return raw_line.decode(self._primary_enc, errors="strict")
+        except UnicodeDecodeError:
+            if self._fallback is not None:
+                return raw_line.decode(self._fallback, errors="replace")
+            return raw_line.decode(self._primary_enc, errors="replace")
+
+    def _read_wide_chunk(self) -> str:
+        if self._eof or self._decoder is None:
             return ""
         chunk = self._raw.read(_DECODE_CHUNK_BYTES)
         eof = len(chunk) == 0
         if eof:
             self._eof = True
-        if self._using_fallback or self._fallback is None:
-            return self._decoder.decode(chunk, final=eof)
-        try:
-            text = self._decoder.decode(chunk, final=eof)
-        except UnicodeDecodeError as exc:
-            raw_bytes = exc.object
-            prefix = raw_bytes[: exc.start].decode(
-                self._primary_slice_enc, errors="strict"
-            )
-            has_non_ascii = self._saw_non_ascii or (
-                bool(prefix) and not prefix.isascii()
-            )
-            if has_non_ascii and not self.allow_midstream_fallback:
-                raise
-            self._decoder = codecs.getincrementaldecoder(self._fallback)(
-                "replace"
-            )
-            self._using_fallback = True
-            suffix = self._decoder.decode(raw_bytes[exc.start :], final=eof)
-            return prefix + suffix
-        if text and not text.isascii():
-            self._saw_non_ascii = True
-        return text
+        return self._decoder.decode(chunk, final=eof)
 
     def read_sample(self, max_chars: int = 4096) -> str:
-        parts: list[str] = []
+        if self._is_wide_utf:
+            parts: list[str] = []
+            total = 0
+            while total < max_chars and not self._eof:
+                piece = self._read_wide_chunk()
+                if piece:
+                    parts.append(piece)
+                    total += len(piece)
+            return "".join(parts)[:max_chars]
+
+        raw = self._raw.read(max_chars * 2)
+        if self._strip_utf8_bom and raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        out: list[str] = []
         total = 0
-        while total < max_chars and not self._eof:
-            piece = self._read_decoded_chunk()
-            if piece:
-                parts.append(piece)
-                total += len(piece)
-        return "".join(parts)[:max_chars]
+        pos = 0
+        n = len(raw)
+        while pos < n and total < max_chars:
+            match = _BYTE_LINE_BREAK_RE.search(raw, pos)
+            if match is None:
+                tail = raw[pos:]
+                decoded_tail = _decode_strict_prefix(
+                    tail, self._primary_enc, allow_tail_trim=True
+                )
+                if decoded_tail is None:
+                    enc = self._fallback or self._primary_enc
+                    decoded_tail = tail.decode(enc, errors="replace")
+                out.append(decoded_tail)
+                break
+            end = match.end()
+            line = self._decode_raw_line(raw[pos:end])
+            out.append(line)
+            total += len(line)
+            pos = end
+        return "".join(out)[:max_chars]
 
     def __iter__(self) -> _FallbackLineReader:
         return self
 
     def __next__(self) -> str:
+        if self._is_wide_utf:
+            while True:
+                match = _LINE_BREAK_RE.search(self._text_buf, self._text_pos)
+                if match is not None:
+                    end = match.end()
+                    if (
+                        end == len(self._text_buf)
+                        and match.group(0) == "\r"
+                        and not self._eof
+                    ):
+                        self._text_buf = self._text_buf[self._text_pos :]
+                        self._text_pos = 0
+                        more = self._read_wide_chunk()
+                        if more:
+                            self._text_buf += more
+                            continue
+                        end = len(self._text_buf)
+                    line = self._text_buf[self._text_pos : end]
+                    self._text_pos = end
+                    return line
+                if self._eof:
+                    if self._text_pos < len(self._text_buf):
+                        line = self._text_buf[self._text_pos :]
+                        self._text_buf = ""
+                        self._text_pos = 0
+                        return line
+                    raise StopIteration
+                if self._text_pos > 0:
+                    self._text_buf = self._text_buf[self._text_pos :]
+                    self._text_pos = 0
+                more = self._read_wide_chunk()
+                if more:
+                    self._text_buf += more
+                    if len(self._text_buf) > _MAX_LINE_CHARS:
+                        raise csv.Error("line exceeds maximum supported length")
+
         while True:
-            match = _LINE_BREAK_RE.search(self._buf)
-            if match is not None:
-                end = match.end()
-                # If a lone '\r' sits right at the end of the buffer and more
-                # bytes remain, read ahead so '\r\n' is not split into two lines.
+            bmatch = _BYTE_LINE_BREAK_RE.search(self._byte_buf, self._byte_pos)
+            if bmatch is not None:
+                end = bmatch.end()
                 if (
-                    end == len(self._buf)
-                    and match.group(0) == "\r"
+                    end == len(self._byte_buf)
+                    and bmatch.group(0) == b"\r"
                     and not self._eof
                 ):
-                    more = self._read_decoded_chunk()
-                    if more:
-                        self._buf += more
+                    self._byte_buf = self._byte_buf[self._byte_pos :]
+                    self._byte_pos = 0
+                    bmore = self._read_raw_chunk()
+                    if bmore:
+                        self._byte_buf += bmore
                         continue
-                line = self._buf[:end]
-                self._buf = self._buf[end:]
-                return line
+                    end = len(self._byte_buf)
+                raw_line = self._byte_buf[self._byte_pos : end]
+                self._byte_pos = end
+                return self._decode_raw_line(raw_line)
 
             if self._eof:
-                if self._buf:
-                    line = self._buf
-                    self._buf = ""
-                    return line
+                if self._byte_pos < len(self._byte_buf):
+                    raw_line = self._byte_buf[self._byte_pos :]
+                    self._byte_buf = b""
+                    self._byte_pos = 0
+                    return self._decode_raw_line(raw_line)
                 raise StopIteration
 
-            more = self._read_decoded_chunk()
-            if more:
-                self._buf += more
-                if len(self._buf) > _MAX_LINE_CHARS:
+            if self._byte_pos > 0:
+                self._byte_buf = self._byte_buf[self._byte_pos :]
+                self._byte_pos = 0
+            bmore = self._read_raw_chunk()
+            if bmore:
+                self._byte_buf += bmore
+                if len(self._byte_buf) > _MAX_LINE_CHARS:
                     raise csv.Error("line exceeds maximum supported length")
 
 
@@ -468,44 +734,36 @@ def iter_markdown_lines(
 
     is_tsv = ext == ".tsv"
 
-    for idx, encoding in enumerate(encodings):
-        fallback = encodings[idx + 1] if idx < len(encodings) - 1 else None
-        emitted_any = False
-        try:
-            with path.open("rb") as raw:
-                stream = _FallbackLineReader(
-                    raw,
-                    primary=encoding,
-                    fallback=fallback,
-                )
-                for line in _iter_table_lines(
-                    stream,
-                    is_tsv=is_tsv,
-                    head=head,
-                    headers=headers,
-                    show_all=show_all,
-                ):
-                    if not emitted_any:
-                        emitted_any = True
-                        stream.allow_midstream_fallback = True
-                    yield line
-                return
-        except UnicodeDecodeError:
-            if fallback is not None and not emitted_any:
-                continue
-            safe_stderr(
-                f"Error: '{name}' contains invalid {encoding} encoding."
+    primary = encodings[0]
+    fallback = encodings[1] if len(encodings) > 1 else None
+    try:
+        with path.open("rb") as raw:
+            stream = _FallbackLineReader(
+                raw,
+                primary=primary,
+                fallback=fallback,
             )
-            raise SystemExit(3)
-        except csv.Error as e:
-            safe_stderr(
-                f"Error: '{name}' could not be parsed as CSV: "
-                f"{sanitize_inline(str(e))}"
+            yield from _iter_table_lines(
+                stream,
+                is_tsv=is_tsv,
+                head=head,
+                headers=headers,
+                show_all=show_all,
             )
-            raise SystemExit(3)
-        except OSError:
-            report_open_error(path)
-            raise SystemExit(3)
+    except UnicodeDecodeError:
+        safe_stderr(
+            f"Error: '{name}' contains invalid {primary} encoding."
+        )
+        raise SystemExit(3)
+    except csv.Error as e:
+        safe_stderr(
+            f"Error: '{name}' could not be parsed as CSV: "
+            f"{sanitize_inline(str(e))}"
+        )
+        raise SystemExit(3)
+    except OSError:
+        report_open_error(path)
+        raise SystemExit(3)
 
 
 def to_markdown(

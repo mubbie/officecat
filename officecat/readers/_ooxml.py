@@ -7,7 +7,7 @@ import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO
 
@@ -163,6 +163,13 @@ class _MismatchedZipMemberStream:
             )
         if info.compress_size < 0:
             raise InvalidArchiveError("Invalid ZIP compressed size")
+        if info.file_size < 0:
+            raise InvalidArchiveError("Invalid ZIP uncompressed size")
+        if (
+            info.compress_type == zipfile.ZIP_STORED
+            and info.compress_size != info.file_size
+        ):
+            raise InvalidArchiveError("Inconsistent stored ZIP entry sizes")
 
         fp = path.open("rb")
         try:
@@ -208,6 +215,7 @@ class _MismatchedZipMemberStream:
         self._fp = fp
         self._info = info
         self._remaining = info.compress_size
+        self._bytes_out = 0
         self._crc = 0
         self._done = False
         self._decomp = (
@@ -219,9 +227,22 @@ class _MismatchedZipMemberStream:
     def close(self) -> None:
         self._fp.close()
 
+    def _account_output(self, data: bytes) -> None:
+        self._bytes_out += len(data)
+        if self._bytes_out > self._info.file_size:
+            raise zipfile.BadZipFile(
+                f"Decompressed size exceeds declared size for file "
+                f"{self._info.filename!r}"
+            )
+        self._crc = zlib.crc32(data, self._crc)
+
     def _finalize_crc(self) -> None:
         if not self._done:
             self._done = True
+            if self._bytes_out != self._info.file_size:
+                raise zipfile.BadZipFile(
+                    f"Decompressed size mismatch for file {self._info.filename!r}"
+                )
             if (self._crc & 0xFFFFFFFF) != self._info.CRC:
                 raise zipfile.BadZipFile(
                     f"Bad CRC-32 for file {self._info.filename!r}"
@@ -241,17 +262,22 @@ class _MismatchedZipMemberStream:
             if len(data) != to_read:
                 raise zipfile.BadZipFile("Truncated ZIP entry data")
             self._remaining -= len(data)
-            self._crc = zlib.crc32(data, self._crc)
+            self._account_output(data)
             if self._remaining == 0:
                 self._finalize_crc()
             return data
 
         # Deflate streaming with bounded output size per call.
         while True:
+            read_limit = min(
+                limit, max(self._info.file_size - self._bytes_out + 1, 1)
+            )
             if self._decomp.unconsumed_tail:
-                out = self._decomp.decompress(self._decomp.unconsumed_tail, limit)
+                out = self._decomp.decompress(
+                    self._decomp.unconsumed_tail, read_limit
+                )
                 if out:
-                    self._crc = zlib.crc32(out, self._crc)
+                    self._account_output(out)
                     if self._decomp.eof:
                         self._finalize_crc()
                     return out
@@ -265,9 +291,9 @@ class _MismatchedZipMemberStream:
                 if len(raw) != to_read:
                     raise zipfile.BadZipFile("Truncated ZIP entry data")
                 self._remaining -= len(raw)
-                out = self._decomp.decompress(raw, limit)
+                out = self._decomp.decompress(raw, read_limit)
                 if out:
-                    self._crc = zlib.crc32(out, self._crc)
+                    self._account_output(out)
                     if self._decomp.eof:
                         self._finalize_crc()
                     return out
@@ -276,9 +302,9 @@ class _MismatchedZipMemberStream:
                     return b""
                 continue
 
-            tail = self._decomp.flush(limit)
+            tail = self._decomp.flush(read_limit)
             if tail:
-                self._crc = zlib.crc32(tail, self._crc)
+                self._account_output(tail)
             if not self._decomp.eof:
                 raise zipfile.BadZipFile("Truncated ZIP deflate stream")
             self._finalize_crc()
@@ -298,6 +324,7 @@ class OoxmlPackage:
         self.archive_size = max(archive_size, 1)
         self._archive_size = self.archive_size
         self._path = path
+        self._total_nonstream_bytes = 0
         self._by_exact: dict[str, zipfile.ZipInfo] = {}
         self._by_lower: dict[str, zipfile.ZipInfo] = {}
         offsets: list[int] = []
@@ -338,6 +365,13 @@ class OoxmlPackage:
     def has_member(self, member_name: str) -> bool:
         return self.get_info(member_name) is not None
 
+    def _account_nonstream_bytes(self, n: int) -> None:
+        self._total_nonstream_bytes += n
+        if self._total_nonstream_bytes > MAX_TOTAL_XML_BYTES:
+            raise UnsafeArchiveError(
+                "Archive total XML size exceeds safe decompression limit."
+            )
+
     def open_xml_stream(
         self,
         member_name: str,
@@ -377,15 +411,21 @@ class OoxmlPackage:
         except (OSError, NotImplementedError, zlib.error) as e:
             raise InvalidArchiveError(str(e)) from e
         effective_comp = min(max(info.compress_size, 1), self._archive_size)
+        lower = _normalize_zip_path(info.filename).lower()
         if max_ratio is None:
-            lower = _normalize_zip_path(info.filename).lower()
             max_ratio = _max_ratio_for_member(lower)
+        on_bytes = (
+            None
+            if _is_streamable_xml(lower)
+            else self._account_nonstream_bytes
+        )
         return BoundedXmlStream(
             raw,
             compress_size=effective_comp,
             max_bytes=max_bytes,
             max_ratio=max_ratio,
             max_token_bytes=max_token_bytes,
+            on_bytes=on_bytes,
         )
 
     def parse_xml(
@@ -602,12 +642,14 @@ class BoundedXmlStream:
         max_bytes: int,
         max_ratio: float = MAX_COMPRESSION_RATIO,
         max_token_bytes: int = MAX_XML_TOKEN_BYTES,
+        on_bytes: Callable[[int], None] | None = None,
     ) -> None:
         self._raw = raw
         self._compress_size = max(compress_size, 1)
         self._max_bytes = max_bytes
         self._max_ratio = max_ratio
         self._max_token_bytes = max_token_bytes
+        self._on_bytes = on_bytes
         self._total_read = 0
         self._prolog_done = False
         self._prolog_buf = bytearray()
@@ -717,6 +759,8 @@ class BoundedXmlStream:
             return b""
 
         self._total_read += len(chunk)
+        if self._on_bytes is not None:
+            self._on_bytes(len(chunk))
         if self._total_read > self._max_bytes:
             raise UnsafeArchiveError(
                 "XML content exceeds safe decompression size limit."

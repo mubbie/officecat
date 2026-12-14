@@ -515,6 +515,61 @@ def test_zip_local_header_filename_mismatch_tolerated_safely(
     assert "corrupt" in capsys.readouterr().err.lower()
 
 
+def test_zip_mismatch_fallback_enforces_file_size_and_total_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import officecat.readers._ooxml as ooxml
+
+    src = FIXTURES / "sample.xlsx"
+    target = b"xl/styles.xml"
+    raw = bytearray(src.read_bytes())
+    pos = raw.find(target)
+    assert pos != -1
+    # Flip local header filename to force mismatch fallback on xl/styles.xml
+    raw[pos + len(target) - 1] = ord("L")
+
+    def _find_cd(buf: bytearray, name: bytes) -> int:
+        c = buf.find(b"PK\x01\x02")
+        while c != -1:
+            nlen = struct.unpack_from("<H", buf, c + 28)[0]
+            if buf[c + 46 : c + 46 + nlen] == name:
+                return c
+            c = buf.find(b"PK\x01\x02", c + 4)
+        raise AssertionError(f"CD entry not found: {name!r}")
+
+    cd_pos = _find_cd(raw, target)
+    real_usize = struct.unpack_from("<I", raw, cd_pos + 24)[0]
+    assert real_usize > 100
+
+    # 1. Declared file_size smaller than actual output -> rejected immediately
+    small_buf = bytearray(raw)
+    struct.pack_into("<I", small_buf, cd_pos + 24, 64)
+    p_small = tmp_path / "mm_lie_small.xlsx"
+    p_small.write_bytes(bytes(small_buf))
+    with pytest.raises(SystemExit) as exc:
+        convert(p_small, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+    # 2. Declared file_size larger than actual output -> rejected at EOF
+    large_buf = bytearray(raw)
+    struct.pack_into("<I", large_buf, cd_pos + 24, real_usize + 50)
+    p_large = tmp_path / "mm_lie_large.xlsx"
+    p_large.write_bytes(bytes(large_buf))
+    with pytest.raises(SystemExit) as exc:
+        convert(p_large, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+    # 3. Runtime cumulative non-streamed XML budget accounts fallback bytes
+    p_ok_mm = tmp_path / "mm_styles_ok.xlsx"
+    p_ok_mm.write_bytes(bytes(raw))
+    with ooxml.open_ooxml(p_ok_mm, ".xlsx") as pkg:
+        monkeypatch.setattr(ooxml, "MAX_TOTAL_XML_BYTES", real_usize // 2)
+        with pytest.raises(UnsafeArchiveError, match="total XML size"):
+            pkg.parse_xml("xl/styles.xml")
+
+
 def test_xlsx_shared_string_amplification_bomb_rejected_fast(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

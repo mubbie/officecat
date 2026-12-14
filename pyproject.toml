@@ -26,9 +26,6 @@ classifiers = [
 dependencies = [
     "typer>=0.9",
     "textual>=0.50",
-    "python-docx>=1.0",
-    "python-pptx>=1.0",
-    "python-calamine>=0.2",
     "rich>=13.0",
 ]
 
@@ -42,7 +39,14 @@ officecat = "officecat.cli:cli_entry"
 ocat = "officecat.cli:cli_entry"
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "mypy"]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "python-docx>=1.0",
+    "python-pptx>=1.0",
+    "xlsxwriter>=3.0",
+]
 
 [build-system]
 requires = ["hatchling"]

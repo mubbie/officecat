@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
+import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO
 
 from officecat.readers._errors import report_open_error, safe_stderr
 from officecat.readers._sanitize import col_letter, escape_cell, sanitize_inline
@@ -16,6 +18,16 @@ MAX_COL_CAP = 16_384
 ROW_COUNT_SCAN_LIMIT = 10_000
 _STREAM_LOOKAHEAD = 500
 _PROBE_BYTES = 8192
+_DECODE_CHUNK_BYTES = 16_384
+_MAX_LINE_CHARS = 32 * 1024 * 1024
+_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
+
+_LEGACY_FALLBACK_ENCODINGS: tuple[str, ...] = (
+    "cp932",
+    "cp1250",
+    "gb18030",
+    "cp949",
+)
 
 _BINARY_MAGICS: tuple[bytes, ...] = (
     b"PK\x03\x04",
@@ -39,12 +51,26 @@ _BINARY_MAGICS: tuple[bytes, ...] = (
     b"\x00asm",
 )
 
-# Byte values undefined in Windows-1252.
-_CP1252_UNDEFINED = frozenset((0x81, 0x8D, 0x8F, 0x90, 0x9D))
-
-
 class _BinaryFileError(Exception):
     """Raised when a file with a CSV/TSV extension contains binary data."""
+
+
+def _decodes_strict(
+    sample: bytes, encoding: str, *, allow_tail_trim: bool
+) -> bool:
+    """Return True if `sample` decodes cleanly in `encoding`."""
+    max_trim = 4 if allow_tail_trim else 1
+    n = len(sample)
+    for trim in range(max_trim):
+        end = n - trim
+        if end <= 0:
+            break
+        try:
+            sample[:end].decode(encoding, errors="strict")
+            return True
+        except UnicodeDecodeError:
+            continue
+    return False
 
 
 def _detect_encodings(path: Path) -> list[str] | None:
@@ -85,43 +111,152 @@ def _detect_encodings(path: Path) -> list[str] | None:
         raise _BinaryFileError("NUL bytes detected")
 
     n = len(sample)
+    allow_trim = n == _PROBE_BYTES
     bad_ctrl = sum(
         1 for b in sample if (b < 32 and b not in (9, 10, 13, 27)) or b == 127
     )
 
-    # Check if sample is valid UTF-8 (allowing a truncated multi-byte char at EOF).
-    utf8_ok = False
-    for trim in range(4):
-        end = n - trim
-        if end <= 0:
-            break
-        try:
-            sample[:end].decode("utf-8")
-            utf8_ok = True
-            break
-        except UnicodeDecodeError:
-            continue
-
-    if utf8_ok:
+    if _decodes_strict(sample, "utf-8", allow_tail_trim=allow_trim):
         if (bad_ctrl / n) > 0.05:
             raise _BinaryFileError("Excessive control bytes")
         return ["utf-8-sig", "cp1252"]
 
-    # Non-UTF-8 fallback (e.g. cp1252): be strict about binary junk.
+    # Non-UTF-8 text (cp1252, Shift-JIS, cp1250, GBK, EUC-KR, ...):
+    # reject genuine binary control noise, never undefined cp1252 high bytes.
     if (bad_ctrl / n) > 0.02:
         raise _BinaryFileError("Binary control bytes detected")
-    undef_count = sum(1 for b in sample if b in _CP1252_UNDEFINED)
-    if undef_count > 0 and (undef_count / n) > 0.01:
-        raise _BinaryFileError("Binary non-text bytes detected")
+
+    if _decodes_strict(sample, "cp1252", allow_tail_trim=False):
+        return ["cp1252"]
+
+    for enc in _LEGACY_FALLBACK_ENCODINGS:
+        if _decodes_strict(sample, enc, allow_tail_trim=allow_trim):
+            return [enc, "cp1252"]
 
     return ["cp1252"]
 
 
-def _detect_delimiter(f: TextIO, is_tsv: bool) -> str:
+class _FallbackLineReader:
+    """Line-oriented reader with incremental fallback decoding for CSV streams.
+
+    Reads raw bytes in chunks and splits lines with `newline=""` semantics
+    (preserving `\\r\\n`, `\\n`, `\\r` for `csv.reader`). If `primary` hits a
+    `UnicodeDecodeError` mid-stream, switches cleanly to `fallback` (with
+    `errors="replace"`) once output has started or while all prior bytes were
+    pure ASCII.
+    """
+
+    def __init__(
+        self,
+        raw: BinaryIO,
+        *,
+        primary: str,
+        fallback: str | None,
+    ) -> None:
+        self._raw = raw
+        self._primary = primary
+        self._primary_slice_enc = (
+            "utf-8" if primary.lower() == "utf-8-sig" else primary
+        )
+        self._fallback = fallback
+        self.allow_midstream_fallback = False
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        mode = "strict" if self._fallback is not None else "replace"
+        self._decoder = codecs.getincrementaldecoder(self._primary)(mode)
+        self._using_fallback = False
+        self._saw_non_ascii = False
+        self._buf = ""
+        self._eof = False
+
+    def reset(self) -> None:
+        self._raw.seek(0)
+        self._reset_state()
+
+    def _read_decoded_chunk(self) -> str:
+        if self._eof:
+            return ""
+        chunk = self._raw.read(_DECODE_CHUNK_BYTES)
+        eof = len(chunk) == 0
+        if eof:
+            self._eof = True
+        if self._using_fallback or self._fallback is None:
+            return self._decoder.decode(chunk, final=eof)
+        try:
+            text = self._decoder.decode(chunk, final=eof)
+        except UnicodeDecodeError as exc:
+            raw_bytes = exc.object
+            prefix = raw_bytes[: exc.start].decode(
+                self._primary_slice_enc, errors="strict"
+            )
+            has_non_ascii = self._saw_non_ascii or (
+                bool(prefix) and not prefix.isascii()
+            )
+            if has_non_ascii and not self.allow_midstream_fallback:
+                raise
+            self._decoder = codecs.getincrementaldecoder(self._fallback)(
+                "replace"
+            )
+            self._using_fallback = True
+            suffix = self._decoder.decode(raw_bytes[exc.start :], final=eof)
+            return prefix + suffix
+        if text and not text.isascii():
+            self._saw_non_ascii = True
+        return text
+
+    def read_sample(self, max_chars: int = 4096) -> str:
+        parts: list[str] = []
+        total = 0
+        while total < max_chars and not self._eof:
+            piece = self._read_decoded_chunk()
+            if piece:
+                parts.append(piece)
+                total += len(piece)
+        return "".join(parts)[:max_chars]
+
+    def __iter__(self) -> _FallbackLineReader:
+        return self
+
+    def __next__(self) -> str:
+        while True:
+            match = _LINE_BREAK_RE.search(self._buf)
+            if match is not None:
+                end = match.end()
+                # If a lone '\r' sits right at the end of the buffer and more
+                # bytes remain, read ahead so '\r\n' is not split into two lines.
+                if (
+                    end == len(self._buf)
+                    and match.group(0) == "\r"
+                    and not self._eof
+                ):
+                    more = self._read_decoded_chunk()
+                    if more:
+                        self._buf += more
+                        continue
+                line = self._buf[:end]
+                self._buf = self._buf[end:]
+                return line
+
+            if self._eof:
+                if self._buf:
+                    line = self._buf
+                    self._buf = ""
+                    return line
+                raise StopIteration
+
+            more = self._read_decoded_chunk()
+            if more:
+                self._buf += more
+                if len(self._buf) > _MAX_LINE_CHARS:
+                    raise csv.Error("line exceeds maximum supported length")
+
+
+def _detect_delimiter(reader_stream: _FallbackLineReader, is_tsv: bool) -> str:
     if is_tsv:
         return "\t"
-    sample = f.read(4096)
-    f.seek(0)
+    sample = reader_stream.read_sample(4096)
+    reader_stream.reset()
     first_line = sample.splitlines()[0] if sample else ""
     # Only sniff if comma-split yields a single column
     if len(first_line.split(",")) <= 1:
@@ -135,21 +270,20 @@ def _detect_delimiter(f: TextIO, is_tsv: bool) -> str:
 
 def _format_row(cells: list[str], col_count: int) -> str:
     if len(cells) < col_count:
-        padded = cells + [""] * (col_count - len(cells))
-        return "| " + " | ".join(padded) + " |"
-    return "| " + " | ".join(cells[:col_count]) + " |"
+        cells = cells + [""] * (col_count - len(cells))
+    return "| " + " | ".join(cells) + " |"
 
 
 def _iter_table_lines(
-    f: TextIO,
+    stream: _FallbackLineReader,
     *,
     is_tsv: bool,
     head: int | None,
     headers: int,
     show_all: bool,
 ) -> Iterator[str]:
-    delimiter = _detect_delimiter(f, is_tsv)
-    reader = csv.reader(f, delimiter=delimiter)
+    delimiter = _detect_delimiter(stream, is_tsv)
+    reader = csv.reader(stream, delimiter=delimiter)
 
     col_cap = MAX_COL_CAP if show_all else DEFAULT_COL_CAP
     streaming_all = show_all and head is None
@@ -187,11 +321,16 @@ def _iter_table_lines(
         total_rows += 1
         if buffer_limit is not None and len(buffered_rows) >= buffer_limit:
             if streaming_all:
-                # Emit buffered header + rows, then stream this and remaining rows.
+                if row_len > max_cols_seen:
+                    max_cols_seen = row_len
+                cur_kept = [escape_cell(c) for c in raw_row[:col_cap]]
                 col_count = max(
                     len(header_row),
                     max((len(r) for r in buffered_rows), default=0),
+                    len(cur_kept),
                 )
+                if col_count == 0:
+                    continue
                 if not has_header:
                     padded_headers = [col_letter(c) for c in range(col_count)]
                 else:
@@ -204,24 +343,34 @@ def _iter_table_lines(
                     yield _format_row(row, col_count)
                 buffered_rows.clear()
 
-                # Yield current row and stream the rest in O(1) memory.
-                if row_len > max_cols_seen:
-                    max_cols_seen = row_len
-                yield _format_row(
-                    [escape_cell(c) for c in raw_row[:col_cap]], col_count
-                )
+                # Yield current row and stream the rest in O(1) memory without
+                # silently dropping columns on wider later rows.
+                max_streamed_cols = max(col_count, len(cur_kept))
+                yield _format_row(cur_kept, col_count)
                 for rem_row in reader:
-                    if len(rem_row) > max_cols_seen:
-                        max_cols_seen = len(rem_row)
-                    yield _format_row(
-                        [escape_cell(c) for c in rem_row[:col_cap]], col_count
+                    rem_len = len(rem_row)
+                    if rem_len > max_cols_seen:
+                        max_cols_seen = rem_len
+                    rem_kept = [escape_cell(c) for c in rem_row[:col_cap]]
+                    if len(rem_kept) > max_streamed_cols:
+                        max_streamed_cols = len(rem_kept)
+                    yield _format_row(rem_kept, col_count)
+
+                stream_notices: list[str] = []
+                if max_streamed_cols > col_count:
+                    stream_notices.append(
+                        f"*Note: rows after row {_STREAM_LOOKAHEAD} had up to "
+                        f"{max_streamed_cols:,} columns "
+                        f"(header had {col_count:,}).*"
                     )
                 if max_cols_seen > col_cap:
-                    yield ""
-                    yield (
+                    stream_notices.append(
                         f"*Columns beyond {col_cap:,} omitted "
                         f"(file has {max_cols_seen:,} columns).*"
                     )
+                if stream_notices:
+                    yield ""
+                    yield from stream_notices
                 return
 
             if stop_at_cap:
@@ -312,13 +461,15 @@ def iter_markdown_lines(
     is_tsv = ext == ".tsv"
 
     for idx, encoding in enumerate(encodings):
-        has_fallback = idx < len(encodings) - 1
-        errors_mode = "strict" if has_fallback else "replace"
+        fallback = encodings[idx + 1] if idx < len(encodings) - 1 else None
         emitted_any = False
         try:
-            with path.open(
-                encoding=encoding, newline="", errors=errors_mode
-            ) as stream:
+            with path.open("rb") as raw:
+                stream = _FallbackLineReader(
+                    raw,
+                    primary=encoding,
+                    fallback=fallback,
+                )
                 for line in _iter_table_lines(
                     stream,
                     is_tsv=is_tsv,
@@ -326,11 +477,13 @@ def iter_markdown_lines(
                     headers=headers,
                     show_all=show_all,
                 ):
-                    emitted_any = True
+                    if not emitted_any:
+                        emitted_any = True
+                        stream.allow_midstream_fallback = True
                     yield line
                 return
         except UnicodeDecodeError:
-            if has_fallback and not emitted_any:
+            if fallback is not None and not emitted_any:
                 continue
             safe_stderr(
                 f"Error: '{name}' contains invalid {encoding} encoding."

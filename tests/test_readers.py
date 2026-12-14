@@ -67,6 +67,60 @@ def test_csv_cp1252_fallback(tmp_path: Path) -> None:
     assert "€10" in md
 
 
+def test_csv_streaming_wide_late_row_preserves_columns(tmp_path: Path) -> None:
+    p = tmp_path / "ragged_late.csv"
+    lines = ["a,b"] + [f"{i},x" for i in range(600)]
+    lines.append("600,y,EXTRA1,EXTRA2,EXTRA3")
+    lines.append("601,z")
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    streamed = "\n".join(iter_markdown_lines(p, show_all=True))
+    assert "| 600 | y | EXTRA1 | EXTRA2 | EXTRA3 |" in streamed
+    assert "| 601 | z |" in streamed
+    assert "up to 5 columns (header had 2)" in streamed
+    assert convert(p, show_all=True) == streamed
+
+
+def test_csv_streaming_late_cp1252_byte_falls_back_cleanly(tmp_path: Path) -> None:
+    p = tmp_path / "late_cp1252.csv"
+    # Exceed both the 8 KiB probe window and the 500-row streaming lookahead
+    # before introducing cp1252 bytes.
+    chunks = [b"name,city\n"]
+    for i in range(2000):
+        chunks.append(f"row{i},{'plainascii' * 8}\n".encode("ascii"))
+    chunks.append("Jos\xe9,M\xfcnchen \u20ac\n".encode("cp1252"))
+    p.write_bytes(b"".join(chunks))
+
+    streamed = "\n".join(iter_markdown_lines(p, show_all=True))
+    assert "| row1999 |" in streamed
+    assert "| José | München € |" in streamed
+
+    full_md = convert(p, show_all=True)
+    assert "| José | München € |" in full_md
+
+
+def test_csv_legacy_encodings_not_rejected_as_binary(tmp_path: Path) -> None:
+    # Shift-JIS (cp932) contains bytes undefined in cp1252 (e.g. 0x81, 0x8F)
+    sjis = tmp_path / "ja_sjis.csv"
+    sjis.write_bytes(
+        "氏名,住所,金額\r\n山田太郎,東京都千代田区,1200\r\n".encode("cp932")
+    )
+    md_sjis = convert(sjis)
+    assert "| 氏名 | 住所 | 金額 |" in md_sjis
+    assert "| 山田太郎 | 東京都千代田区 | 1200 |" in md_sjis
+
+    # Central European Windows-1250 uses 0x8D / 0x9D (undefined in cp1252)
+    cp1250 = tmp_path / "cs_cp1250.csv"
+    cp1250.write_bytes(
+        "jméno,město,poznámka\r\nŠťastný,Ústí nad Labem,ťuk Ťukov\r\n".encode(
+            "cp1250"
+        )
+    )
+    md_1250 = convert(cp1250)
+    assert "| jméno | město | poznámka |" in md_1250
+    assert "| Šťastný | Ústí nad Labem | ťuk Ťukov |" in md_1250
+
+
 def test_xlsx_fixture_and_sheet_selection() -> None:
     md_all = convert(FIXTURES / "sample.xlsx")
     assert "## Sheet: Sales" in md_all

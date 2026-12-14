@@ -319,18 +319,6 @@ def _extract_txbx_blocks(
     return blocks
 
 
-def _extract_paragraph_text(p_elem: ET.Element) -> str:
-    """Extract visible text from a <w:p> element iteratively."""
-    raw_text, extra_blocks = _extract_paragraph_and_textboxes(
-        p_elem, {}, inline_textboxes=True
-    )
-    if not extra_blocks:
-        return raw_text
-    parts = [raw_text.strip()] if raw_text.strip() else []
-    parts.extend(b.strip() for b in extra_blocks if b.strip())
-    return "\n".join(parts)
-
-
 def _extract_cell_text(tc_elem: ET.Element, *, base_table_depth: int = 0) -> str:
     """Extract text from a <w:tc> element iteratively, including nested tables."""
     segments: list[str] = []

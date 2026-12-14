@@ -58,18 +58,18 @@ _BUILTIN_DATE_FMTS = {
     50, 51, 52, 53, 54, 55, 56, 57, 58,
 }
 _BUILTIN_TIME_FMTS = {18, 19, 20, 21, 32, 33, 34, 35, 45, 46, 47}
-_BUILTIN_FRAC_TIME_FMTS = {47}
+_BUILTIN_FRAC_TIME_DIGITS = {47: 1}  # Built-in 47 is mmss.0
 _BUILTIN_DATETIME_FMTS = {22}
 
 _QUOTED_OR_ESCAPED_RE = re.compile(r'"[^"]*"|\\.|_.|\*.')
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _DURATION_RE = re.compile(r"\[[hms]+\]", re.IGNORECASE)
-_FRAC_SEC_RE = re.compile(r"(?:s+|\[s+\])\.0+", re.IGNORECASE)
+_FRAC_SEC_RE = re.compile(r"(?:s+|\[s+\])\.(0+)", re.IGNORECASE)
 _AMPM_RE = re.compile(r"am/pm|a/p", re.IGNORECASE)
 _DT_TOKEN_RE = re.compile(r"y+|d+|m+|h+|s+")
 
-# Style date spec: (kind, has_fractional_seconds).
-_DateStyle = tuple[str, bool]
+# Style date spec: (kind, fractional_second_digits).
+_DateStyle = tuple[str, int]
 
 # Cell values collected during pass 1: already-escaped text or deferred SST index.
 _CellToken = str | int
@@ -209,10 +209,18 @@ def _row_index_from_ref(ref: str) -> int | None:
     return val if val >= 1 else None
 
 
-def _row_index_from_r_attr(r_attr: str | None, prev_sheet_row: int) -> int | None:
-    """Resolve sheet row index from <row r=...> alone, or None if > MAX_EXCEL_ROW."""
+def _resolve_sheet_row(
+    r_attr: str | None,
+    first_cell_ref: str | None,
+    prev_sheet_row: int,
+) -> int | None:
+    """Resolve strictly increasing 1-based row index, or None if > MAX_EXCEL_ROW."""
+    r_val: int | None = None
     if r_attr and r_attr.isascii() and r_attr.isdigit():
         r_val = int(r_attr)
+    elif first_cell_ref:
+        r_val = _row_index_from_ref(first_cell_ref)
+    if r_val is not None:
         if r_val > MAX_EXCEL_ROW:
             return None
         if r_val > prev_sheet_row:
@@ -227,26 +235,13 @@ def _row_index_from_elem(row_elem: ET.Element, prev_sheet_row: int) -> int | Non
     Returns None for out-of-range rows beyond Excel's 1,048,576-row limit.
     """
     r_attr = row_elem.get("r")
-    if r_attr and r_attr.isascii() and r_attr.isdigit():
-        r_val = int(r_attr)
-        if r_val > MAX_EXCEL_ROW:
-            return None
-        if r_val > prev_sheet_row:
-            return r_val
-    else:
+    first_ref: str | None = None
+    if not (r_attr and r_attr.isascii() and r_attr.isdigit()):
         for child in row_elem:
             if local_tag(child.tag) == "c":
-                ref = child.get("r")
-                if ref:
-                    r_val_opt = _row_index_from_ref(ref)
-                    if r_val_opt is not None:
-                        if r_val_opt > MAX_EXCEL_ROW:
-                            return None
-                        if r_val_opt > prev_sheet_row:
-                            return r_val_opt
+                first_ref = child.get("r")
                 break
-    nxt = prev_sheet_row + 1
-    return nxt if nxt <= MAX_EXCEL_ROW else None
+    return _resolve_sheet_row(r_attr, first_ref, prev_sheet_row)
 
 
 def _classify_format_code(code: str) -> str | None:
@@ -284,17 +279,18 @@ def _classify_format_code(code: str) -> str | None:
     return None
 
 
-def _format_has_fractional_seconds(code: str) -> bool:
-    """Return True if an Excel custom format code requests sub-second digits."""
+def _format_fractional_seconds_digits(code: str) -> int:
+    """Return the number of sub-second digits (0..6) requested by an Excel format."""
     first_section = code.split(";")[0]
     cleaned = _QUOTED_OR_ESCAPED_RE.sub("", first_section)
-    return _FRAC_SEC_RE.search(cleaned) is not None
+    m = _FRAC_SEC_RE.search(cleaned)
+    return min(len(m.group(1)), 6) if m is not None else 0
 
 
 def _load_style_date_kinds(
     pkg: OoxmlPackage, wb_rels: dict[str, tuple[str, str]]
 ) -> list[_DateStyle | None]:
-    """Return a list mapping cell style index `s` -> (date/time kind, frac_secs)."""
+    """Return a list mapping cell style index `s` -> (date/time kind, frac_digits)."""
     styles_path: str | None = None
     for rel_type, target in wb_rels.values():
         if rel_type.endswith("/styles"):
@@ -321,7 +317,7 @@ def _load_style_date_kinds(
                     try:
                         kind = _classify_format_code(code)
                         custom_fmts[int(nid_s)] = (
-                            (kind, _format_has_fractional_seconds(code))
+                            (kind, _format_fractional_seconds_digits(code))
                             if kind is not None
                             else None
                         )
@@ -341,11 +337,11 @@ def _load_style_date_kinds(
                     if nid in custom_fmts:
                         style = custom_fmts[nid]
                     elif nid in _BUILTIN_DATE_FMTS:
-                        style = ("date", False)
+                        style = ("date", 0)
                     elif nid in _BUILTIN_TIME_FMTS:
-                        style = ("time", nid in _BUILTIN_FRAC_TIME_FMTS)
+                        style = ("time", _BUILTIN_FRAC_TIME_DIGITS.get(nid, 0))
                     elif nid in _BUILTIN_DATETIME_FMTS:
-                        style = ("datetime", False)
+                        style = ("datetime", 0)
                 xf_kinds.append(style)
 
     return xf_kinds
@@ -356,18 +352,23 @@ def _format_excel_serial(
     kind: str,
     *,
     date1904: bool,
-    fractional_seconds: bool = False,
+    fractional_digits: int = 0,
 ) -> str:
     """Format an Excel serial float according to its date/time kind."""
     if math.isnan(val) or math.isinf(val):
         return _format_cell(val)
 
+    frac_digits = max(0, min(fractional_digits, 6))
+    scale = 10**frac_digits if frac_digits > 0 else 1
+
     if kind == "timedelta":
         if abs(val) > 3_650_000:
             return _format_cell(val)
-        if fractional_seconds:
-            total_ms = round(val * 86_400_000)
-            return str(datetime.timedelta(milliseconds=total_ms))
+        if frac_digits > 0:
+            total_units = round(val * 86_400 * scale)
+            total_secs, sub = divmod(total_units, scale)
+            base_td = str(datetime.timedelta(seconds=total_secs))
+            return f"{base_td}.{sub:0{frac_digits}d}" if sub else base_td
         total_secs = round(val * 86_400)
         return str(datetime.timedelta(seconds=total_secs))
 
@@ -376,35 +377,28 @@ def _format_excel_serial(
 
     whole = int(math.floor(val))
     frac = val - whole
-    if fractional_seconds:
-        total_ms = round(frac * 86_400_000)
-        if total_ms >= 86_400_000:
-            whole += total_ms // 86_400_000
-            total_ms %= 86_400_000
-        secs_int, millis = divmod(total_ms, 1000)
-        micros = millis * 1000
-    else:
-        secs_int = round(frac * 86_400)
-        if secs_int >= 86_400:
-            whole += secs_int // 86_400
-            secs_int %= 86_400
-        micros = 0
+    day_units = 86_400 * scale
+    total_units = round(frac * day_units)
+    if total_units >= day_units:
+        whole += total_units // day_units
+        total_units %= day_units
+    secs_int, sub = divmod(total_units, scale)
 
     hours, rem = divmod(secs_int, 3600)
     minutes, seconds = divmod(rem, 60)
+    time_str = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    if sub:
+        time_str += f".{sub:0{frac_digits}d}"
 
     if kind == "time" or (whole == 0 and not date1904):
-        return datetime.time(hours, minutes, seconds, micros).isoformat()
+        return time_str
 
     # Excel's 1900 date system includes the non-existent leap day 1900-02-29
     # at serial 60; preserve it as a distinct date so 59 and 60 do not collide.
     if not date1904 and whole == 60:
-        if kind == "date" and secs_int == 0 and micros == 0:
+        if kind == "date" and secs_int == 0 and sub == 0:
             return "1900-02-29"
-        return (
-            "1900-02-29T"
-            + datetime.time(hours, minutes, seconds, micros).isoformat()
-        )
+        return f"1900-02-29T{time_str}"
 
     try:
         if date1904:
@@ -416,12 +410,10 @@ def _format_excel_serial(
     except OverflowError:
         return _format_cell(val)
 
-    if kind == "date" and secs_int == 0 and micros == 0:
+    if kind == "date" and secs_int == 0 and sub == 0:
         return base.isoformat()
 
-    return datetime.datetime(
-        base.year, base.month, base.day, hours, minutes, seconds, micros
-    ).isoformat()
+    return f"{base.isoformat()}T{time_str}"
 
 
 def _extract_si_text(elem: ET.Element) -> str:
@@ -849,13 +841,13 @@ def _format_cell_value_fast(
         if 0 <= s_idx < len(xf_date_kinds):
             date_style = xf_date_kinds[s_idx]
             if date_style is not None:
-                date_kind, frac_secs = date_style
+                date_kind, frac_digits = date_style
                 return (
                     _format_excel_serial(
                         num,
                         date_kind,
                         date1904=date1904,
-                        fractional_seconds=frac_secs,
+                        fractional_digits=frac_digits,
                     ),
                     0,
                 )
@@ -1248,6 +1240,14 @@ def _read_sheet_fast(
         if data.total_rows > data.kept_row_count:
             data.row_count_capped = True
 
+    def _count_unknown_elem() -> None:
+        nonlocal unknown_elems
+        unknown_elems += 1
+        if unknown_elems > unknown_limit:
+            raise UnsafeArchiveError(
+                "XML part exceeds safe element count limit."
+            )
+
     def _ensure_eager_sst() -> None:
         nonlocal eager_sst_list, eager_sst_by_str, eager_checked
         if not eager_checked:
@@ -1359,17 +1359,9 @@ def _read_sheet_fast(
                                     done = True
                                     break
                             else:
-                                unknown_elems += 1
-                                if unknown_elems > unknown_limit:
-                                    raise UnsafeArchiveError(
-                                        "XML part exceeds safe element count limit."
-                                    )
+                                _count_unknown_elem()
                         else:
-                            unknown_elems += 1
-                            if unknown_elems > unknown_limit:
-                                raise UnsafeArchiveError(
-                                    "XML part exceeds safe element count limit."
-                                )
+                            _count_unknown_elem()
                     if done or pos >= blen:
                         break
                     if not b_matched:
@@ -1539,8 +1531,8 @@ def _read_sheet_fast(
                         row_attrs_str, declared_prefixes
                     )
                     pos = tag_end
-                    sheet_row = _row_index_from_r_attr(
-                        row_attrs.get("r"), prev_sheet_row
+                    sheet_row = _resolve_sheet_row(
+                        row_attrs.get("r"), None, prev_sheet_row
                     )
                     if sheet_row is not None:
                         prev_sheet_row = sheet_row
@@ -1553,11 +1545,7 @@ def _read_sheet_fast(
                             done = True
                             break
                     else:
-                        unknown_elems += 1
-                        if unknown_elems > unknown_limit:
-                            raise UnsafeArchiveError(
-                                "XML part exceeds safe element count limit."
-                            )
+                        _count_unknown_elem()
                     continue
 
                 end_row = buf.find("</row>", tag_end)
@@ -1589,27 +1577,16 @@ def _read_sheet_fast(
                         or blank_c_fullmatch(row_body) is not None
                     )
                 ):
-                    if r_attr and r_attr.isascii() and r_attr.isdigit():
-                        sheet_row = _row_index_from_r_attr(r_attr, prev_sheet_row)
-                    else:
-                        fc = _FIRST_C_REF_RE.search(row_body)
-                        sheet_row = None
-                        if fc is not None:
-                            rv = _row_index_from_ref(fc.group(1))
-                            if rv is not None:
-                                if rv > MAX_EXCEL_ROW:
-                                    sheet_row = None
-                                elif rv > prev_sheet_row:
-                                    sheet_row = rv
-                                else:
-                                    nxt = prev_sheet_row + 1
-                                    sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
-                            else:
-                                nxt = prev_sheet_row + 1
-                                sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
-                        else:
-                            nxt = prev_sheet_row + 1
-                            sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
+                    fc = (
+                        None
+                        if (r_attr and r_attr.isascii() and r_attr.isdigit())
+                        else _FIRST_C_REF_RE.search(row_body)
+                    )
+                    sheet_row = _resolve_sheet_row(
+                        r_attr,
+                        fc.group(1) if fc is not None else None,
+                        prev_sheet_row,
+                    )
                     pos = next_pos
                     if sheet_row is not None:
                         prev_sheet_row = sheet_row
@@ -1635,11 +1612,7 @@ def _read_sheet_fast(
                             done = True
                             break
                     else:
-                        unknown_elems += 1
-                        if unknown_elems > unknown_limit:
-                            raise UnsafeArchiveError(
-                                "XML part exceeds safe element count limit."
-                            )
+                        _count_unknown_elem()
                     continue
 
                 # ── Parse cells in row_body (fast regex, else single-row ET) ──
@@ -1774,32 +1747,13 @@ def _read_sheet_fast(
                 # Determine sheet_row identically to _row_index_from_elem.
                 if parsed_via_et and row_elem is not None:
                     sheet_row = _row_index_from_elem(row_elem, prev_sheet_row)
-                elif r_attr and r_attr.isascii() and r_attr.isdigit():
-                    sheet_row = _row_index_from_r_attr(r_attr, prev_sheet_row)
                 else:
-                    if first_cell_ref:
-                        rv = _row_index_from_ref(first_cell_ref)
-                        if rv is not None:
-                            if rv > MAX_EXCEL_ROW:
-                                sheet_row = None
-                            elif rv > prev_sheet_row:
-                                sheet_row = rv
-                            else:
-                                nxt = prev_sheet_row + 1
-                                sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
-                        else:
-                            nxt = prev_sheet_row + 1
-                            sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
-                    else:
-                        nxt = prev_sheet_row + 1
-                        sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
+                    sheet_row = _resolve_sheet_row(
+                        r_attr, first_cell_ref, prev_sheet_row
+                    )
 
                 if sheet_row is None:
-                    unknown_elems += 1
-                    if unknown_elems > unknown_limit:
-                        raise UnsafeArchiveError(
-                            "XML part exceeds safe element count limit."
-                        )
+                    _count_unknown_elem()
                     continue
                 prev_sheet_row = sheet_row
 
@@ -2561,7 +2515,6 @@ def _resolve_token(tok: _CellToken | None, sst: dict[int, str]) -> str:
 
 def _preflight_output_size(
     collected: list[_SheetData],
-    sst_map: dict[int, str],
     deferred_sst_chars: int,
 ) -> None:
     """Reject > MAX_OUTPUT_CHARS workbooks before streaming any stdout chunks."""
@@ -2705,7 +2658,7 @@ def iter_markdown_chunks(
                     "Shared strings expansion exceeds safe limit."
                 )
 
-            _preflight_output_size(collected, sst_map, deferred_sst_chars)
+            _preflight_output_size(collected, deferred_sst_chars)
 
             total_output_chars = 0
             emitted_sections = 0

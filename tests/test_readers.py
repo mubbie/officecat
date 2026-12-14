@@ -758,8 +758,8 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     assert _format_excel_serial(0.0, "time", date1904=True) == "00:00:00"
     assert _format_excel_serial(0.5, "time", date1904=True) == "12:00:00"
 
-    # Whole-second rounding when format has no fractional seconds, millisecond
-    # rounding only when the format requests fractional seconds (.0 / .000),
+    # Whole-second rounding when format has no fractional seconds, exact
+    # sub-second digit precision when the format requests .0 / .00 / .000,
     # and clean midnight carry across date/time boundaries.
     assert (
         _format_excel_serial(0.64604166, "time", date1904=False)
@@ -767,9 +767,33 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     )
     assert (
         _format_excel_serial(
-            0.64604166, "time", date1904=False, fractional_seconds=True
+            0.64604166, "time", date1904=False, fractional_digits=3
         )
-        == "15:30:17.999000"
+        == "15:30:17.999"
+    )
+    assert (
+        _format_excel_serial(
+            44927.5000058, "time", date1904=False, fractional_digits=3
+        )
+        == "12:00:00.501"
+    )
+    assert (
+        _format_excel_serial(
+            44927.5000058, "time", date1904=False, fractional_digits=2
+        )
+        == "12:00:00.50"
+    )
+    assert (
+        _format_excel_serial(
+            44927.5000058, "time", date1904=False, fractional_digits=1
+        )
+        == "12:00:00.5"
+    )
+    assert (
+        _format_excel_serial(
+            0.5000058, "timedelta", date1904=False, fractional_digits=3
+        )
+        == "12:00:00.501"
     )
     assert (
         _format_excel_serial(0.999999999, "time", date1904=False)
@@ -777,7 +801,7 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     )
     assert (
         _format_excel_serial(
-            0.999999999, "time", date1904=False, fractional_seconds=True
+            0.999999999, "time", date1904=False, fractional_digits=3
         )
         == "00:00:00"
     )
@@ -798,9 +822,9 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
             45306.123456789,
             "datetime",
             date1904=False,
-            fractional_seconds=True,
+            fractional_digits=3,
         )
-        == "2024-01-15T02:57:46.667000"
+        == "2024-01-15T02:57:46.667"
     )
 
     # Excel 1900 leap-year bug: serials 59, 60, 61 stay distinct
@@ -841,19 +865,24 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
         zf.writestr(
             "xl/styles.xml",
             f'<styleSheet xmlns="{xl_ns}">'
-            '<numFmts count="4">'
+            '<numFmts count="6">'
             '<numFmt numFmtId="166" formatCode="mmm"/>'
             '<numFmt numFmtId="27" formatCode="General"/>'
             '<numFmt numFmtId="167" formatCode="h:mm:ss\\ AM/PM"/>'
             '<numFmt numFmtId="168" formatCode="hh:mm:ss.000"/>'
+            '<numFmt numFmtId="169" formatCode="hh:mm:ss.00"/>'
+            '<numFmt numFmtId="170" formatCode="hh:mm:ss.0"/>'
             "</numFmts>"
-            '<cellXfs count="6">'
+            '<cellXfs count="9">'
             '<xf numFmtId="0"/>'
             '<xf numFmtId="166"/>'
             '<xf numFmtId="14"/>'
             '<xf numFmtId="27"/>'
             '<xf numFmtId="167"/>'
             '<xf numFmtId="168"/>'
+            '<xf numFmtId="169"/>'
+            '<xf numFmtId="170"/>'
+            '<xf numFmtId="47"/>'
             "</cellXfs></styleSheet>",
         )
         zf.writestr(
@@ -867,6 +896,9 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
             '<c r="E1" t="inlineStr"><is><t>TimeSec</t></is></c>'
             '<c r="F1" t="inlineStr"><is><t>TimeMs</t></is></c>'
             '<c r="G1" t="inlineStr"><is><t>Carry</t></is></c>'
+            '<c r="H1" t="inlineStr"><is><t>Time2</t></is></c>'
+            '<c r="I1" t="inlineStr"><is><t>Time1</t></is></c>'
+            '<c r="J1" t="inlineStr"><is><t>Builtin47</t></is></c>'
             "</row>"
             '<row r="2">'
             '<c r="A2" s="1"><v>45000</v></c>'
@@ -874,15 +906,18 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
             '<c r="C2" s="2"><v>60</v></c>'
             '<c r="D2" s="3"><v>45000</v></c>'
             '<c r="E2" s="4"><v>0.64604166</v></c>'
-            '<c r="F2" s="5"><v>0.64604166</v></c>'
+            '<c r="F2" s="5"><v>44927.5000058</v></c>'
             '<c r="G2" s="4"><v>0.999999999</v></c>'
+            '<c r="H2" s="6"><v>44927.5000058</v></c>'
+            '<c r="I2" s="7"><v>44927.5000058</v></c>'
+            '<c r="J2" s="8"><v>44927.5000058</v></c>'
             "</row></sheetData></worksheet>",
         )
 
     md = convert(p)
     assert (
         "| 2023-03-15 | 12:00:00 | 1900-02-29 | 45000 | 15:30:18 "
-        "| 15:30:17.999000 | 00:00:00 |" in md
+        "| 12:00:00.501 | 00:00:00 | 12:00:00.50 | 12:00:00.5 | 12:00:00.5 |" in md
     )
 
 

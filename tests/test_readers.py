@@ -1177,59 +1177,149 @@ def test_xlsx_fast_path_matches_iterparse_and_streams_identically(
 
 
 def test_xlsx_default_stops_early_on_blank_formatted_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    import json
+    import sys
+
     import officecat.readers.xlsx as xlsx
+    from officecat.cli import cli_entry
 
     rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
     od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
-    # 2 data rows, then 120 blank formatted rows, then a late data row at 123.
-    parts = [
+    def _make_wb(name: str, rows_xml: list[str]) -> Path:
+        p = tmp_path / name
+        with zipfile.ZipFile(p, "w") as zf:
+            zf.writestr(
+                "_rels/.rels",
+                f'<Relationships xmlns="{rel_ns}">'
+                f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+                ' Target="xl/workbook.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+                '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+                "</sheets></workbook>",
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                f'<Relationships xmlns="{rel_ns}">'
+                f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+                ' Target="worksheets/sheet1.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                f'<worksheet xmlns="{xl_ns}"><sheetData>{"".join(rows_xml)}'
+                "</sheetData></worksheet>",
+            )
+        return p
+
+    # 1. Formatted blank rows (<c s="1"/>) before late data
+    fmt_rows = [
         '<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>',
         '<row r="2"><c r="A2"><v>1</v></c></row>',
+    ] + [
+        f'<row r="{r}"><c r="A{r}" s="1"/><c r="B{r}" s="1"/></row>'
+        for r in range(3, 123)
+    ] + ['<row r="123"><c r="A123"><v>999</v></c></row>']
+    p_fmt = _make_wb("blank_fmt.xlsx", fmt_rows)
+
+    # 2. Self-closing blank rows (<row r="..."/>) before late data
+    sc_rows = [
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>',
+        '<row r="2"><c r="A2"><v>1</v></c></row>',
+    ] + [f'<row r="{r}"/>' for r in range(3, 123)] + [
+        '<row r="123"><c r="A123"><v>999</v></c></row>'
     ]
-    for r in range(3, 123):
-        parts.append(
-            f'<row r="{r}"><c r="A{r}" s="1"/><c r="B{r}" s="1"/></row>'
-        )
-    parts.append('<row r="123"><c r="A123"><v>999</v></c></row>')
+    p_sc = _make_wb("blank_selfclose.xlsx", sc_rows)
 
-    p = tmp_path / "blank_fmt.xlsx"
-    with zipfile.ZipFile(p, "w") as zf:
-        zf.writestr(
-            "_rels/.rels",
-            f'<Relationships xmlns="{rel_ns}">'
-            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
-            ' Target="xl/workbook.xml"/></Relationships>',
-        )
-        zf.writestr(
-            "xl/workbook.xml",
-            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
-            '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
-            "</sheets></workbook>",
-        )
-        zf.writestr(
-            "xl/_rels/workbook.xml.rels",
-            f'<Relationships xmlns="{rel_ns}">'
-            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
-            ' Target="worksheets/sheet1.xml"/></Relationships>',
-        )
-        zf.writestr(
-            "xl/worksheets/sheet1.xml",
-            f'<worksheet xmlns="{xl_ns}"><sheetData>{"".join(parts)}'
-            "</sheetData></worksheet>",
-        )
+    # 3. Rows with empty <v/> elements (row_max_col < 0 path) before late data
+    emptyv_rows = [
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>',
+        '<row r="2"><c r="A2"><v>1</v></c></row>',
+    ] + [
+        f'<row r="{r}"><c r="A{r}"><v></v></c></row>' for r in range(3, 123)
+    ] + ['<row r="123"><c r="A123"><v>999</v></c></row>']
+    p_emptyv = _make_wb("blank_emptyv.xlsx", emptyv_rows)
 
-    # Lower ROW_COUNT_SCAN_LIMIT to 50 so default preview stops early on blanks
-    # while --all still scans through all blank rows to row 123.
+    # 4. Leading blank rows before any data
+    lead_rows = [f'<row r="{r}"/>' for r in range(1, 121)] + [
+        '<row r="121"><c r="A121" t="inlineStr"><is><t>H</t></is></c></row>',
+        '<row r="122"><c r="A122"><v>999</v></c></row>',
+    ]
+    p_lead = _make_wb("blank_leading.xlsx", lead_rows)
+
+    # 5. Blank rows after reaching DEFAULT_ROW_CAP (counting_only stop)
+    cap_rows = ['<row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row>']
+    cap_rows += [f'<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>' for r in range(2, 12)]
+    cap_rows += [
+        f'<row r="{r}"><c r="A{r}"><v></v></c></row>' for r in range(12, 132)
+    ]
+    cap_rows.append('<row r="132"><c r="A132"><v>999</v></c></row>')
+    p_cap = _make_wb("blank_after_cap.xlsx", cap_rows)
+
     monkeypatch.setattr(xlsx, "ROW_COUNT_SCAN_LIMIT", 50)
-    md_default = convert(p)
-    assert "| 1 |" in md_default
-    assert "| 999 |" not in md_default
+    notice = "*Stopped after 50 consecutive blank rows; use --all to see later rows.*"
 
-    md_all = convert(p, show_all=True)
-    assert "| 1 |" in md_all
-    assert "blank rows omitted" in md_all
-    assert "| 999 |" in md_all
+    def _force_iter(target: Path, **kw: object) -> str:
+        with monkeypatch.context() as mp:
+            def _fb(*_a: object, **_k: object) -> object:
+                raise xlsx._FallbackToIterparse
+
+            mp.setattr(xlsx, "_read_sheet_fast", _fb)
+            return xlsx.to_markdown(target, **kw)  # type: ignore[arg-type]
+
+    for target in (p_fmt, p_sc, p_emptyv):
+        md_default = convert(target)
+        assert "| 1 |" in md_default
+        assert "| 999 |" not in md_default
+        assert notice in md_default
+        assert _force_iter(target) == md_default
+
+        md_head = convert(target, head=20)
+        assert "| 1 |" in md_head
+        assert "| 999 |" not in md_head
+        assert notice in md_head
+        assert _force_iter(target, head=20) == md_head
+
+        md_all = convert(target, show_all=True)
+        assert "| 1 |" in md_all
+        assert "blank rows omitted" in md_all
+        assert "| 999 |" in md_all
+        assert notice not in md_all
+        assert _force_iter(target, show_all=True) == md_all
+
+        md_all_head = convert(target, show_all=True, head=20)
+        assert "| 999 |" in md_all_head
+        assert notice not in md_all_head
+
+    # Leading blanks: must report stopped notice rather than *Empty sheet.*
+    md_lead = convert(p_lead)
+    assert notice in md_lead
+    assert "*Empty sheet.*" not in md_lead
+    assert _force_iter(p_lead) == md_lead
+    assert "| 999 |" in convert(p_lead, show_all=True)
+
+    # Counting-only stop after hitting DEFAULT_ROW_CAP
+    with monkeypatch.context() as mp:
+        mp.setattr(xlsx, "DEFAULT_ROW_CAP", 5)
+        md_cap = convert(p_cap)
+        assert "*Showing 5 of 10+ rows.*" in md_cap
+        assert notice in md_cap
+        assert _force_iter(p_cap) == md_cap
+
+    # CLI plain, --head 20, and --json all include the notice
+    for argv, is_json in (
+        ([str(p_fmt), "--plain"], False),
+        ([str(p_fmt), "--plain", "--head", "20"], False),
+        ([str(p_fmt), "--json"], True),
+        ([str(p_sc), "--plain"], False),
+    ):
+        monkeypatch.setattr(sys, "argv", ["officecat", *argv])
+        cli_entry()
+        out = capsys.readouterr().out
+        text = json.loads(out)["markdown"] if is_json else out
+        assert notice in text

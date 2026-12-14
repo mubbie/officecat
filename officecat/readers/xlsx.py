@@ -741,6 +741,7 @@ class _SheetData:
     total_rows: int = 0
     last_phys_row: int = 0
     row_count_capped: bool = False
+    stopped_on_blank_rows: bool = False
     min_col_kept: int | None = None
     max_col_kept: int = -1
     max_col_seen: int = -1
@@ -1106,6 +1107,7 @@ def _read_sheet_fast(
     row_cap: int | None,
     col_cap: int,
     stop_at_cap: bool,
+    stop_on_blanks: bool,
     xf_date_kinds: list[_DateStyle | None],
     date1904: bool,
     needed_sst: set[int],
@@ -1146,6 +1148,11 @@ def _read_sheet_fast(
             data.packed_chars += len(joined) + 1
             block_lines.clear()
             block_ncols = 0
+
+    def _mark_stopped_on_blanks() -> None:
+        data.stopped_on_blank_rows = True
+        if data.total_rows > data.kept_row_count:
+            data.row_count_capped = True
 
     def _ensure_eager_sst() -> None:
         nonlocal eager_sst_list, eager_sst_by_str, eager_checked
@@ -1224,17 +1231,24 @@ def _read_sheet_fast(
                         if r_val <= MAX_EXCEL_ROW:
                             if r_val > prev_sheet_row:
                                 prev_sheet_row = r_val
+                                advanced = True
                             else:
                                 nxt = prev_sheet_row + 1
                                 if nxt <= MAX_EXCEL_ROW:
                                     prev_sheet_row = nxt
-                        consecutive_blank_xml_rows += 1
-                        if (
-                            row_cap is not None
-                            and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
-                        ):
-                            done = True
-                            break
+                                    advanced = True
+                                else:
+                                    advanced = False
+                            if advanced:
+                                consecutive_blank_xml_rows += 1
+                                if (
+                                    stop_on_blanks
+                                    and consecutive_blank_xml_rows
+                                    >= ROW_COUNT_SCAN_LIMIT
+                                ):
+                                    _mark_stopped_on_blanks()
+                                    done = True
+                                    break
                     if done or pos >= blen:
                         break
                     if not b_matched:
@@ -1407,13 +1421,14 @@ def _read_sheet_fast(
                     )
                     if sheet_row is not None:
                         prev_sheet_row = sheet_row
-                    consecutive_blank_xml_rows += 1
-                    if (
-                        row_cap is not None
-                        and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
-                    ):
-                        done = True
-                        break
+                        consecutive_blank_xml_rows += 1
+                        if (
+                            stop_on_blanks
+                            and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
+                        ):
+                            _mark_stopped_on_blanks()
+                            done = True
+                            break
                     continue
 
                 end_row = buf.find("</row>", tag_end)
@@ -1469,26 +1484,27 @@ def _read_sheet_fast(
                     pos = next_pos
                     if sheet_row is not None:
                         prev_sheet_row = sheet_row
-                    consecutive_blank_xml_rows += 1
-                    if (
-                        blank_schema is None
-                        and r_attr is not None
-                        and consecutive_blank_xml_rows >= 4
-                        and blank_schema_recompiles < _SCHEMA_MAX_RECOMPILES
-                        and row_body.strip()
-                    ):
-                        cand_blank = _build_blank_row_schema(
-                            row_attrs_str, r_attr, row_body
-                        )
-                        if cand_blank is not None:
-                            blank_schema = cand_blank
-                            blank_schema_recompiles += 1
-                    if (
-                        row_cap is not None
-                        and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
-                    ):
-                        done = True
-                        break
+                        consecutive_blank_xml_rows += 1
+                        if (
+                            blank_schema is None
+                            and r_attr is not None
+                            and consecutive_blank_xml_rows >= 4
+                            and blank_schema_recompiles < _SCHEMA_MAX_RECOMPILES
+                            and row_body.strip()
+                        ):
+                            cand_blank = _build_blank_row_schema(
+                                row_attrs_str, r_attr, row_body
+                            )
+                            if cand_blank is not None:
+                                blank_schema = cand_blank
+                                blank_schema_recompiles += 1
+                        if (
+                            stop_on_blanks
+                            and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
+                        ):
+                            _mark_stopped_on_blanks()
+                            done = True
+                            break
                     continue
 
                 # ── Parse cells in row_body (fast regex, else single-row ET) ──
@@ -1648,7 +1664,11 @@ def _read_sheet_fast(
                             break
                     elif not has_any_for_cap:
                         consecutive_blank_xml_rows += 1
-                        if consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT:
+                        if (
+                            stop_on_blanks
+                            and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
+                        ):
+                            _mark_stopped_on_blanks()
                             done = True
                             break
                     continue
@@ -1684,9 +1704,10 @@ def _read_sheet_fast(
                 if row_max_col < 0:
                     consecutive_blank_xml_rows += 1
                     if (
-                        row_cap is not None
+                        stop_on_blanks
                         and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
                     ):
+                        _mark_stopped_on_blanks()
                         done = True
                         break
                     continue
@@ -1949,6 +1970,7 @@ def _read_sheet_iterparse(
     row_cap: int | None,
     col_cap: int,
     stop_at_cap: bool,
+    stop_on_blanks: bool,
     xf_date_kinds: list[_DateStyle | None],
     date1904: bool,
     needed_sst: set[int],
@@ -2047,7 +2069,13 @@ def _read_sheet_iterparse(
                     break
             elif not has_any:
                 consecutive_blank_xml_rows += 1
-                if consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT:
+                if (
+                    stop_on_blanks
+                    and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
+                ):
+                    data.stopped_on_blank_rows = True
+                    if data.total_rows > data.kept_row_count:
+                        data.row_count_capped = True
                     break
             continue
 
@@ -2084,9 +2112,12 @@ def _read_sheet_iterparse(
         if row_max_col < 0:
             consecutive_blank_xml_rows += 1
             if (
-                row_cap is not None
+                stop_on_blanks
                 and consecutive_blank_xml_rows >= ROW_COUNT_SCAN_LIMIT
             ):
+                data.stopped_on_blank_rows = True
+                if data.total_rows > data.kept_row_count:
+                    data.row_count_capped = True
                 break
             continue
 
@@ -2232,6 +2263,7 @@ def _read_sheet(
     row_cap: int | None,
     col_cap: int,
     stop_at_cap: bool,
+    stop_on_blanks: bool,
     xf_date_kinds: list[_DateStyle | None],
     date1904: bool,
     needed_sst: set[int],
@@ -2255,6 +2287,7 @@ def _read_sheet(
             row_cap=row_cap,
             col_cap=col_cap,
             stop_at_cap=stop_at_cap,
+            stop_on_blanks=stop_on_blanks,
             xf_date_kinds=xf_date_kinds,
             date1904=date1904,
             needed_sst=sheet_needed,
@@ -2273,6 +2306,7 @@ def _read_sheet(
             row_cap=row_cap,
             col_cap=col_cap,
             stop_at_cap=stop_at_cap,
+            stop_on_blanks=stop_on_blanks,
             xf_date_kinds=xf_date_kinds,
             date1904=date1904,
             needed_sst=needed_sst,
@@ -2454,6 +2488,7 @@ def iter_markdown_chunks(
                     row_cap=sheet_row_cap,
                     col_cap=col_cap,
                     stop_at_cap=stop_at_cap,
+                    stop_on_blanks=not show_all,
                     xf_date_kinds=xf_date_kinds,
                     date1904=date1904,
                     needed_sst=needed_sst,
@@ -2466,7 +2501,11 @@ def iter_markdown_chunks(
                 collected.append(sdata)
                 if len(collected) > 1:
                     est_lines += 3
-                est_lines += 4 + sdata.kept_row_count
+                est_lines += (
+                    4
+                    + sdata.kept_row_count
+                    + (2 if sdata.stopped_on_blank_rows else 0)
+                )
 
                 if cell_budget[0] <= 0:
                     break
@@ -2493,6 +2532,10 @@ def iter_markdown_chunks(
                 emitted_sections += 1
 
                 safe_name = sanitize_inline(sdata.name)
+                blank_stop_notice = (
+                    f"*Stopped after {ROW_COUNT_SCAN_LIMIT:,} consecutive "
+                    "blank rows; use --all to see later rows.*"
+                )
 
                 if sdata.is_chart_sheet:
                     yield f"## Sheet: {safe_name}\n\n*Chart sheet.*"
@@ -2501,11 +2544,16 @@ def iter_markdown_chunks(
                 if not sdata.has_header and sdata.kept_row_count == 0:
                     if headers > 0 and sdata.last_phys_row > 0:
                         unit = "row" if sdata.last_phys_row == 1 else "rows"
-                        yield (
+                        msg = (
                             f"## Sheet: {safe_name}\n\n"
                             f"*Header row {headers} is beyond the last row "
                             f"of data ({sdata.last_phys_row:,} {unit}).*"
                         )
+                        if sdata.stopped_on_blank_rows:
+                            msg += f"\n{blank_stop_notice}"
+                        yield msg
+                    elif sdata.stopped_on_blank_rows:
+                        yield f"## Sheet: {safe_name}\n\n{blank_stop_notice}"
                     else:
                         yield f"## Sheet: {safe_name}\n\n*Empty sheet.*"
                     continue
@@ -2515,12 +2563,17 @@ def iter_markdown_chunks(
                 col_count = col_end - min_col
                 if col_count <= 0:
                     if sdata.max_col_seen >= col_cap:
-                        yield (
+                        msg = (
                             f"## Sheet: {safe_name}\n\n"
                             f"*All data lies beyond column {col_cap:,} "
                             f"(sheet spans {sdata.max_col_seen + 1:,} columns). "
                             f"Use --all to view.*"
                         )
+                        if sdata.stopped_on_blank_rows:
+                            msg += f"\n{blank_stop_notice}"
+                        yield msg
+                    elif sdata.stopped_on_blank_rows:
+                        yield f"## Sheet: {safe_name}\n\n{blank_stop_notice}"
                     else:
                         yield f"## Sheet: {safe_name}\n\n*Empty sheet.*"
                     continue
@@ -2614,6 +2667,8 @@ def iter_markdown_chunks(
                             f"*Showing {sdata.kept_row_count} of "
                             f"{sdata.total_rows:,} rows.*"
                         )
+                if sdata.stopped_on_blank_rows:
+                    notices.append(blank_stop_notice)
                 if sdata.max_col_seen >= col_cap:
                     notices.append(
                         f"*Columns beyond {col_cap:,} omitted "

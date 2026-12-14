@@ -678,6 +678,60 @@ def test_xlsx_physical_headers_blank_rows_and_beyond_data(tmp_path: Path) -> Non
         == "*Header row 10 is beyond the last row of data (2 rows).*"
     )
 
+    # --headers N landing on a blank row with data past row_cap (both short gap
+    # truncated by --head and long gap collapsed to a gap marker) must never
+    # misreport *Empty sheet.*
+    gap_xlsx = tmp_path / "gap_headers.xlsx"
+    with zipfile.ZipFile(gap_xlsx, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>'
+            '<row r="1"><c r="A1"><v>1</v></c></row>'
+            '<row r="10"><c r="A10"><v>10</v></c><c r="B10"><v>20</v></c></row>'
+            '<row r="1048576"><c r="A1048576"><v>99</v></c></row>'
+            '<row r="99999999999999999999">'
+            '<c r="A99999999999999999999"><v>777</v></c></row>'
+            "</sheetData></worksheet>",
+        )
+
+    # Short blank gap filled up to head cap with blank header row 3
+    md_short = convert(gap_xlsx, headers=3, head=4)
+    assert "*Empty sheet.*" not in md_short
+    assert "| A | B |" in md_short
+
+    # Long blank gap collapsed to a marker row; out-of-range row > 1,048,576 ignored
+    md_long = convert(gap_xlsx, headers=100, show_all=True)
+    assert "*Empty sheet.*" not in md_long
+    assert "| A |" in md_long
+    assert "blank rows omitted" in md_long
+    assert "| 99 |" in md_long
+    assert "777" not in md_long
+
+    # Full view under --all never materializes 1M blank rows
+    md_all = convert(gap_xlsx, show_all=True)
+    assert "*... (1,048,565 blank rows omitted) ...*" in md_all
+    assert "| 99 |" in md_all
+    assert "777" not in md_all
+    assert len(md_all.splitlines()) < 30
+
 
 def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     tmp_path: Path,

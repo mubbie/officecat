@@ -29,6 +29,8 @@ from officecat.readers._sanitize import (
 DEFAULT_ROW_CAP = 500
 DEFAULT_COL_CAP = 256
 MAX_COL_CAP = 16_384
+MAX_EXCEL_ROW = 1_048_576
+MAX_CONSECUTIVE_BLANK_ROWS = 10
 ROW_COUNT_SCAN_LIMIT = 10_000
 MAX_SHARED_STRINGS = 5_000_000
 MAX_TOTAL_CELLS = 10_000_000
@@ -111,22 +113,32 @@ def _row_index_from_ref(ref: str) -> int | None:
     return val if val >= 1 else None
 
 
-def _row_index_from_elem(row_elem: ET.Element, prev_sheet_row: int) -> int:
-    """Determine the strictly increasing 1-based sheet row index for <row>."""
+def _row_index_from_elem(row_elem: ET.Element, prev_sheet_row: int) -> int | None:
+    """Determine the strictly increasing 1-based sheet row index for <row>.
+
+    Returns None for out-of-range rows beyond Excel's 1,048,576-row limit.
+    """
     r_attr = row_elem.get("r")
     if r_attr and r_attr.isascii() and r_attr.isdigit():
         r_val = int(r_attr)
+        if r_val > MAX_EXCEL_ROW:
+            return None
         if r_val > prev_sheet_row:
             return r_val
-    for child in row_elem:
-        if local_tag(child.tag) == "c":
-            ref = child.get("r")
-            if ref:
-                r_val_opt = _row_index_from_ref(ref)
-                if r_val_opt is not None and r_val_opt > prev_sheet_row:
-                    return r_val_opt
-            break
-    return prev_sheet_row + 1
+    else:
+        for child in row_elem:
+            if local_tag(child.tag) == "c":
+                ref = child.get("r")
+                if ref:
+                    r_val_opt = _row_index_from_ref(ref)
+                    if r_val_opt is not None:
+                        if r_val_opt > MAX_EXCEL_ROW:
+                            return None
+                        if r_val_opt > prev_sheet_row:
+                            return r_val_opt
+                break
+    nxt = prev_sheet_row + 1
+    return nxt if nxt <= MAX_EXCEL_ROW else None
 
 
 def _classify_format_code(code: str) -> str | None:
@@ -396,7 +408,8 @@ class _SheetData:
     name: str
     header_row: dict[int, _CellToken] = field(default_factory=dict)
     has_header: bool = False
-    data_rows: list[dict[int, _CellToken]] = field(default_factory=list)
+    # Each entry is either a sparse cell dict or an int count of omitted blank rows.
+    data_rows: list[dict[int, _CellToken] | int] = field(default_factory=list)
     total_rows: int = 0
     last_phys_row: int = 0
     row_count_capped: bool = False
@@ -591,6 +604,11 @@ def _read_sheet(
         in_row = False
 
         sheet_row = _row_index_from_elem(elem, prev_sheet_row)
+        if sheet_row is None:
+            elem.clear()
+            if sheet_data_elem is not None and len(sheet_data_elem) >= 512:
+                sheet_data_elem.clear()
+            continue
         prev_sheet_row = sheet_row
 
         # If we already hit row_cap, count remaining physical rows up to the
@@ -602,7 +620,10 @@ def _read_sheet(
                 sheet_data_elem.clear()
             if has_any and first_used_row is not None:
                 phys_row = sheet_row - first_used_row + 1
-                delta = max(phys_row - prev_nonempty_phys, 1)
+                gap = max(phys_row - prev_nonempty_phys - 1, 0)
+                delta = (
+                    (gap + 1) if gap <= MAX_CONSECUTIVE_BLANK_ROWS else 2
+                )
                 prev_nonempty_phys = phys_row
                 data.last_phys_row = phys_row
                 data.total_rows += delta
@@ -675,37 +696,79 @@ def _read_sheet(
         if row_max_col > data.max_col_seen:
             data.max_col_seen = row_max_col
 
-        # Preserve interior blank rows between the previous non-empty row and
-        # this one, bounded by row_cap and cell_budget.
+        # Preserve short interior blank runs (<= MAX_CONSECUTIVE_BLANK_ROWS)
+        # verbatim, and collapse longer runs into a single gap marker row so
+        # sparse sheets never materialize millions of empty rows.
         data_start = (headers + 1) if headers > 0 else 1
         gap_start = max(prev_nonempty_phys + 1, data_start)
         blank_gap = max(0, phys_row - gap_start)
         if blank_gap > 0:
-            can_keep = blank_gap
-            if row_cap is not None:
-                can_keep = min(can_keep, max(0, row_cap - len(data.data_rows)))
-            can_keep = min(can_keep, max(0, cell_budget[0]))
-            if can_keep > 0:
-                data.data_rows.extend({} for _ in range(can_keep))
-                data.total_rows += can_keep
-                cell_budget[0] -= can_keep
-            overflow = blank_gap - can_keep
-            if overflow > 0:
-                if row_cap is None or cell_budget[0] <= 0:
-                    data.cells_truncated = True
-                    prev_nonempty_phys = phys_row
-                    break
-                prev_nonempty_phys = phys_row
-                if stop_at_cap:
+            # Ensure column bounds reflect kept cells even if a blank gap fills
+            # row_cap before this non-empty row can be appended (e.g. blank header
+            # row with data beyond row_cap).
+            if row_cells:
+                kept_min = min(row_cells)
+                kept_max = max(row_cells)
+                if data.min_col_kept is None or kept_min < data.min_col_kept:
+                    data.min_col_kept = kept_min
+                if kept_max > data.max_col_kept:
+                    data.max_col_kept = kept_max
+
+            if blank_gap > MAX_CONSECUTIVE_BLANK_ROWS:
+                if row_cap is None or len(data.data_rows) < row_cap:
+                    data.data_rows.append(blank_gap)
                     data.total_rows += 1
-                    data.row_count_capped = True
-                    break
-                data.total_rows += overflow + 1
-                if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
-                    data.total_rows = ROW_COUNT_SCAN_LIMIT
-                    data.row_count_capped = True
-                    break
-                continue
+                    cell_budget[0] -= 1
+                    if cell_budget[0] <= 0:
+                        data.cells_truncated = True
+                        prev_nonempty_phys = phys_row
+                        break
+                    if (
+                        stop_at_cap
+                        and row_cap is not None
+                        and len(data.data_rows) >= row_cap
+                    ):
+                        prev_nonempty_phys = phys_row
+                        data.total_rows += 1
+                        data.row_count_capped = True
+                        break
+                else:
+                    prev_nonempty_phys = phys_row
+                    data.total_rows += 2
+                    if stop_at_cap or data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                        if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                            data.total_rows = ROW_COUNT_SCAN_LIMIT
+                        data.row_count_capped = True
+                        break
+                    continue
+            else:
+                can_keep = blank_gap
+                if row_cap is not None:
+                    can_keep = min(
+                        can_keep, max(0, row_cap - len(data.data_rows))
+                    )
+                can_keep = min(can_keep, max(0, cell_budget[0]))
+                if can_keep > 0:
+                    data.data_rows.extend({} for _ in range(can_keep))
+                    data.total_rows += can_keep
+                    cell_budget[0] -= can_keep
+                overflow = blank_gap - can_keep
+                if overflow > 0:
+                    if row_cap is None or cell_budget[0] <= 0:
+                        data.cells_truncated = True
+                        prev_nonempty_phys = phys_row
+                        break
+                    prev_nonempty_phys = phys_row
+                    if stop_at_cap:
+                        data.total_rows += 1
+                        data.row_count_capped = True
+                        break
+                    data.total_rows += overflow + 1
+                    if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                        data.total_rows = ROW_COUNT_SCAN_LIMIT
+                        data.row_count_capped = True
+                        break
+                    continue
 
         if row_cap is not None and len(data.data_rows) >= row_cap:
             data.total_rows += 1
@@ -965,11 +1028,15 @@ def to_markdown(
                     rows_to_render = rows_to_render[:max_render_rows]
                     sdata.cells_truncated = True
 
-                for row_dict in rows_to_render:
-                    cells = [
-                        _resolve_token(row_dict.get(c), sst_map)
-                        for c in range(min_col, col_end)
-                    ]
+                for row_entry in rows_to_render:
+                    if isinstance(row_entry, int):
+                        marker = f"*... ({row_entry:,} blank rows omitted) ...*"
+                        cells = [marker] + [""] * (col_count - 1)
+                    else:
+                        cells = [
+                            _resolve_token(row_entry.get(c), sst_map)
+                            for c in range(min_col, col_end)
+                        ]
                     row_line = "| " + " | ".join(cells) + " |"
                     total_output_chars += len(row_line) + 1
                     if total_output_chars > MAX_OUTPUT_CHARS:

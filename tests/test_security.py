@@ -363,6 +363,33 @@ def test_memory_bomb_subprocess_bounded_rss(tmp_path: Path) -> None:
     if sys.platform != "win32":
         assert float(rss_s) < 200.0
 
+    # Also verify a tiny xlsx with row r="99999999999999999999" under --all
+    # stays bounded (< 200 MB RSS) instead of materializing millions of blank rows.
+    huge_r = tmp_path / "huge_r.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        huge_r,
+        "xl/worksheets/sheet1.xml",
+        b'<?xml version="1.0"?><worksheet '
+        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Name</t></is></c></row>'
+        b'<row r="99999999999999999999">'
+        b'<c r="A99999999999999999999"><v>2</v></c></row>'
+        b"</sheetData></worksheet>",
+    )
+    script_all = script.replace("'--plain'", "'--plain', '--all', '--sheet', '1'")
+    res2 = subprocess.run(
+        [sys.executable, "-c", script_all, str(huge_r)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    rc2, rss2, _err2 = res2.stdout.strip().split("|", 2)
+    assert int(rc2) == 0
+    if sys.platform != "win32":
+        assert float(rss2) < 200.0
+
 
 def test_legitimate_high_ratio_blank_form_docx_allowed(tmp_path: Path) -> None:
     # A ~160:1 blank-form docx (>10 MiB repetitive XML) must not trip the

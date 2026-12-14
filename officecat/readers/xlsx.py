@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from officecat.readers import _ooxml
 from officecat.readers._errors import fail_ooxml_error, safe_stderr
 from officecat.readers._ooxml import (
     MAX_STREAM_PART_BYTES,
@@ -603,6 +604,8 @@ def _load_needed_shared_strings_iterparse(
     ancestors: list[ET.Element] = []
     in_si = False
     si_elems = 0
+    unknown_elems = 0
+    unknown_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
 
     for event, elem, depth in pkg.iterparse_xml(
         sst_path, max_bytes=MAX_STREAM_PART_BYTES
@@ -620,6 +623,12 @@ def _load_needed_shared_strings_iterparse(
                 if si_elems > MAX_SI_ELEMENTS:
                     raise UnsafeArchiveError(
                         "Shared string entry exceeds safe element count limit."
+                    )
+            else:
+                unknown_elems += 1
+                if unknown_elems > unknown_limit:
+                    raise UnsafeArchiveError(
+                        "XML part exceeds safe element count limit."
                     )
             continue
 
@@ -695,6 +704,8 @@ class _EagerSstCache:
         ancestors: list[ET.Element] = []
         in_si = False
         si_elems = 0
+        unknown_elems = 0
+        unknown_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
         try:
             for event, elem, depth in self._pkg.iterparse_xml(
                 self._sst_path, max_bytes=MAX_STREAM_PART_BYTES
@@ -712,6 +723,12 @@ class _EagerSstCache:
                         if si_elems > MAX_SI_ELEMENTS:
                             raise UnsafeArchiveError(
                                 "Shared string entry exceeds safe element count limit."
+                            )
+                    else:
+                        unknown_elems += 1
+                        if unknown_elems > unknown_limit:
+                            raise UnsafeArchiveError(
+                                "XML part exceeds safe element count limit."
                             )
                     continue
 
@@ -1198,6 +1215,8 @@ def _read_sheet_fast(
     first_used_row: int | None = None
     prev_nonempty_phys = 0
     consecutive_blank_xml_rows = 0
+    unknown_elems = 0
+    unknown_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
 
     eager_sst_list: list[str] | None = None
     eager_sst_by_str: dict[str, str] | None = None
@@ -1279,6 +1298,11 @@ def _read_sheet_fast(
             raise _FallbackToIterparse from exc
         if local_tag(hdr_root.tag) != "worksheet":
             raise _FallbackToIterparse
+        unknown_elems = max(sum(1 for _ in hdr_root.iter()) - 2, 0)
+        if unknown_elems > unknown_limit:
+            raise UnsafeArchiveError(
+                "XML part exceeds safe element count limit."
+            )
         if is_empty_sd:
             if not len(hdr_root) or local_tag(hdr_root[-1].tag) != "sheetData":
                 raise _FallbackToIterparse
@@ -1334,6 +1358,18 @@ def _read_sheet_fast(
                                     _mark_stopped_on_blanks()
                                     done = True
                                     break
+                            else:
+                                unknown_elems += 1
+                                if unknown_elems > unknown_limit:
+                                    raise UnsafeArchiveError(
+                                        "XML part exceeds safe element count limit."
+                                    )
+                        else:
+                            unknown_elems += 1
+                            if unknown_elems > unknown_limit:
+                                raise UnsafeArchiveError(
+                                    "XML part exceeds safe element count limit."
+                                )
                     if done or pos >= blen:
                         break
                     if not b_matched:
@@ -1516,6 +1552,12 @@ def _read_sheet_fast(
                             _mark_stopped_on_blanks()
                             done = True
                             break
+                    else:
+                        unknown_elems += 1
+                        if unknown_elems > unknown_limit:
+                            raise UnsafeArchiveError(
+                                "XML part exceeds safe element count limit."
+                            )
                     continue
 
                 end_row = buf.find("</row>", tag_end)
@@ -1592,6 +1634,12 @@ def _read_sheet_fast(
                             _mark_stopped_on_blanks()
                             done = True
                             break
+                    else:
+                        unknown_elems += 1
+                        if unknown_elems > unknown_limit:
+                            raise UnsafeArchiveError(
+                                "XML part exceeds safe element count limit."
+                            )
                     continue
 
                 # ── Parse cells in row_body (fast regex, else single-row ET) ──
@@ -1747,6 +1795,11 @@ def _read_sheet_fast(
                         sheet_row = nxt if nxt <= MAX_EXCEL_ROW else None
 
                 if sheet_row is None:
+                    unknown_elems += 1
+                    if unknown_elems > unknown_limit:
+                        raise UnsafeArchiveError(
+                            "XML part exceeds safe element count limit."
+                        )
                     continue
                 prev_sheet_row = sheet_row
 
@@ -2094,6 +2147,8 @@ def _read_sheet_iterparse(
     sheet_data_depth: int | None = None
     in_row = False
     row_elems = 0
+    unknown_elems = 0
+    unknown_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
     ancestors: list[ET.Element] = []
     prev_sheet_row = 0
     first_used_row: int | None = None
@@ -2111,10 +2166,22 @@ def _read_sheet_iterparse(
                 if tag == "sheetData":
                     sheet_data_depth = depth
                     sheet_data_elem = elem
+                elif depth >= 2:
+                    unknown_elems += 1
+                    if unknown_elems > unknown_limit:
+                        raise UnsafeArchiveError(
+                            "XML part exceeds safe element count limit."
+                        )
             elif not in_row:
                 if depth == sheet_data_depth + 1 and tag == "row":
                     in_row = True
                     row_elems = 0
+                else:
+                    unknown_elems += 1
+                    if unknown_elems > unknown_limit:
+                        raise UnsafeArchiveError(
+                            "XML part exceeds safe element count limit."
+                        )
             else:
                 row_elems += 1
                 if row_elems > MAX_ROW_ELEMENTS:
@@ -2154,6 +2221,11 @@ def _read_sheet_iterparse(
             elem.clear()
             if sheet_data_elem is not None and len(sheet_data_elem) >= 512:
                 sheet_data_elem.clear()
+            unknown_elems += 1
+            if unknown_elems > unknown_limit:
+                raise UnsafeArchiveError(
+                    "XML part exceeds safe element count limit."
+                )
             continue
         prev_sheet_row = sheet_row
 

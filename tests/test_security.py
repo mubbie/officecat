@@ -1144,3 +1144,124 @@ def test_xlsx_fast_path_rejects_malformed_xml_and_row_element_bombs(
     err = capsys.readouterr().err.lower()
     assert "rejected for safety" in err
     assert "element count" in err
+
+
+def test_streamed_xml_unknown_element_bombs_rejected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import officecat.readers._ooxml as ooxml
+
+    monkeypatch.setattr(ooxml, "MAX_UNKNOWN_XML_ELEMENTS", 200)
+    junk = "<x/>" * 400
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+    # 1. Unknown elements before <sheetData>
+    p_before = tmp_path / "elem_before_sd.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        p_before,
+        "xl/worksheets/sheet1.xml",
+        f'<?xml version="1.0"?><worksheet xmlns="{xl_ns}">'
+        f"{junk}<sheetData/></worksheet>".encode(),
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(p_before, sheet="1")
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err and "element count" in err
+
+    # 2. Unknown non-<row> children inside <sheetData>
+    p_in_sd = tmp_path / "elem_in_sd.xlsx"
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx",
+        p_in_sd,
+        "xl/worksheets/sheet1.xml",
+        f'<?xml version="1.0"?><worksheet xmlns="{xl_ns}">'
+        f"<sheetData>{junk}</sheetData></worksheet>".encode(),
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(p_in_sd, sheet="1")
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err and "element count" in err
+
+    # 3. Unknown non-<si> children inside <sst> (both eager and deferred SST loaders)
+    import officecat.readers.xlsx as xlsx
+
+    p_sst = tmp_path / "elem_in_sst.xlsx"
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        p_sst, "w"
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/worksheets/sheet1.xml":
+                zout.writestr(
+                    item.filename,
+                    f'<?xml version="1.0"?><worksheet xmlns="{xl_ns}">'
+                    '<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c>'
+                    "</row></sheetData></worksheet>",
+                )
+            elif item.filename != "xl/sharedStrings.xml":
+                zout.writestr(item, zin.read(item.filename))
+        zout.writestr(
+            "xl/sharedStrings.xml",
+            f'<?xml version="1.0"?><sst xmlns="{xl_ns}">'
+            f"{junk}<si><t>a</t></si></sst>",
+        )
+    # Eager SST cache path
+    with pytest.raises(SystemExit) as exc:
+        convert(p_sst, sheet="1")
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err and "element count" in err
+
+    # Deferred _load_needed_shared_strings_iterparse path
+    with monkeypatch.context() as mp:
+        mp.setattr(xlsx, "_EAGER_SST_MAX_BYTES", 0)
+        with pytest.raises(SystemExit) as exc:
+            convert(p_sst, sheet="1")
+        assert exc.value.code == 3
+        err = capsys.readouterr().err.lower()
+        assert "rejected for safety" in err and "element count" in err
+
+    # 4. Unknown elements in streamed word/document.xml (before and inside body)
+    for name, body_xml in (
+        (
+            "docx_before_body.docx",
+            f'<?xml version="1.0"?><w:document xmlns:w="{w_ns}">'
+            f"{junk}<w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        ),
+        (
+            "docx_in_body.docx",
+            f'<?xml version="1.0"?><w:document xmlns:w="{w_ns}">'
+            f"<w:body>{junk}<w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        ),
+    ):
+        p_doc = tmp_path / name
+        _replace_zip_member(
+            FIXTURES / "sample.docx", p_doc, "word/document.xml", body_xml.encode()
+        )
+        with pytest.raises(SystemExit) as exc:
+            convert(p_doc)
+        assert exc.value.code == 3
+        err = capsys.readouterr().err.lower()
+        assert "rejected for safety" in err and "element count" in err
+
+    # 5. Unknown elements in streamed word/styles.xml
+    p_styles = tmp_path / "docx_styles_elems.docx"
+    _replace_zip_member(
+        FIXTURES / "sample.docx",
+        p_styles,
+        "word/styles.xml",
+        f'<?xml version="1.0"?><w:styles xmlns:w="{w_ns}">'
+        f"{junk}</w:styles>".encode(),
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(p_styles)
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err and "element count" in err

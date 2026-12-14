@@ -5,8 +5,10 @@ from __future__ import annotations
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from officecat.readers import _ooxml
 from officecat.readers._errors import fail_ooxml_error
 from officecat.readers._ooxml import (
+    MAX_PARSE_XML_ELEMENTS,
     MAX_XML_PART_BYTES,
     InvalidArchiveError,
     OoxmlPackage,
@@ -100,12 +102,19 @@ def _load_style_map(pkg: OoxmlPackage, doc_path: str) -> dict[str, str]:
     styles: dict[str, str] = {}
     ancestors: list[ET.Element] = []
     in_style = False
+    total_elems = 0
+    elem_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
     for event, elem, depth in pkg.iterparse_xml(
         styles_path, max_bytes=MAX_XML_PART_BYTES
     ):
         tag = local_tag(elem.tag)
         if event == "start":
             ancestors.append(elem)
+            total_elems += 1
+            if total_elems > elem_limit:
+                raise UnsafeArchiveError(
+                    "XML part exceeds safe element count limit."
+                )
             if depth == 2 and tag == "style":
                 in_style = True
             continue
@@ -447,6 +456,11 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
             body_depth: int | None = None
             body_elem: ET.Element | None = None
             table_depth = 0
+            p_depth: int | None = None
+            p_elems = 0
+            tbl_elems = 0
+            unknown_elems = 0
+            unknown_limit = _ooxml.MAX_UNKNOWN_XML_ELEMENTS
             container_depths: list[int] = []
             ancestors: list[ET.Element] = []
 
@@ -462,8 +476,16 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                             body_depth = depth
                             body_elem = elem
                             container_depths.append(depth)
+                        elif depth >= 2:
+                            unknown_elems += 1
+                            if unknown_elems > unknown_limit:
+                                raise UnsafeArchiveError(
+                                    "XML part exceeds safe element count limit."
+                                )
                     else:
                         if tag == "tbl":
+                            if table_depth == 0:
+                                tbl_elems = 0
                             table_depth += 1
                             if table_depth > MAX_TABLE_NESTING:
                                 raise UnsafeArchiveError(
@@ -472,10 +494,39 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                         elif (
                             tag == "sdtContent"
                             and table_depth == 0
+                            and p_depth is None
                             and container_depths
                             and depth == container_depths[-1] + 2
                         ):
                             container_depths.append(depth)
+                        elif (
+                            tag == "p"
+                            and table_depth == 0
+                            and p_depth is None
+                            and container_depths
+                            and depth == container_depths[-1] + 1
+                        ):
+                            p_depth = depth
+                            p_elems = 0
+
+                        if p_depth is not None:
+                            p_elems += 1
+                            if p_elems > MAX_PARSE_XML_ELEMENTS:
+                                raise UnsafeArchiveError(
+                                    "XML part exceeds safe element count limit."
+                                )
+                        elif table_depth > 0:
+                            tbl_elems += 1
+                            if tbl_elems > unknown_limit * 2:
+                                raise UnsafeArchiveError(
+                                    "XML part exceeds safe element count limit."
+                                )
+                        elif tag != "sdtContent":
+                            unknown_elems += 1
+                            if unknown_elems > unknown_limit:
+                                raise UnsafeArchiveError(
+                                    "XML part exceeds safe element count limit."
+                                )
                     continue
 
                 # event == "end"
@@ -538,6 +589,8 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                     and container_depths
                     and depth == container_depths[-1] + 1
                 ):
+                    if p_depth == depth:
+                        p_depth = None
                     para_blocks = _format_paragraph_blocks(elem, styles)
                     elem.clear()
                     if (
@@ -547,6 +600,14 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                         and len(body_elem) >= 256
                     ):
                         body_elem.clear()
+
+                    if not para_blocks:
+                        unknown_elems += 1
+                        if unknown_elems > unknown_limit:
+                            raise UnsafeArchiveError(
+                                "XML part exceeds safe element count limit."
+                            )
+                        continue
 
                     hit_head = False
                     for block in para_blocks:

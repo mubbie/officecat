@@ -695,9 +695,14 @@ def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
     assert _classify_format_code("h AM/PM") == "time"
     assert _classify_format_code('0.00" m"') is None
 
-    # Serial < 1 with date format prints time-of-day
+    # Serial < 1 with date format prints time-of-day in 1900 workbooks,
+    # while 1904 workbooks have 1904-01-01 as serial 0.
     assert _format_excel_serial(0.5, "date", date1904=False) == "12:00:00"
     assert _format_excel_serial(0.0, "date", date1904=False) == "00:00:00"
+    assert _format_excel_serial(0.0, "date", date1904=True) == "1904-01-01"
+    assert _format_excel_serial(0.5, "datetime", date1904=True) == "1904-01-01T12:00:00"
+    assert _format_excel_serial(0.0, "time", date1904=True) == "00:00:00"
+    assert _format_excel_serial(0.5, "time", date1904=True) == "12:00:00"
 
     # Millisecond rounding matches Excel/calamine
     assert (

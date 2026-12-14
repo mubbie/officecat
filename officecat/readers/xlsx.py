@@ -244,7 +244,7 @@ def _format_excel_serial(val: float, kind: str, *, date1904: bool) -> str:
     hours, rem = divmod(secs_int, 3600)
     minutes, seconds = divmod(rem, 60)
 
-    if whole == 0:
+    if kind == "time" or (whole == 0 and not date1904):
         return datetime.time(hours, minutes, seconds, micros).isoformat()
 
     # Excel's 1900 date system includes the non-existent leap day 1900-02-29

@@ -14,12 +14,21 @@ def test_tui_scroll_and_quit() -> None:
         async with app.run_test() as pilot:
             assert app.title == "officecat — demo.docx"
             scroll = app.query_one("#md-scroll")
+            # Markdown is mounted in batches. Wait for layout on slower runners.
+            async def wait_for_layout() -> None:
+                while scroll.max_scroll_y == 0:
+                    await pilot.pause()
+
+            await asyncio.wait_for(wait_for_layout(), timeout=5)
             assert scroll.scroll_y == 0
             await pilot.press("pagedown")
+            await pilot.wait_for_scheduled_animations()
             assert scroll.scroll_y > 0
             await pilot.press("end")
+            await pilot.wait_for_scheduled_animations()
             assert scroll.scroll_y == scroll.max_scroll_y
             await pilot.press("home")
+            await pilot.wait_for_scheduled_animations()
             assert scroll.scroll_y == 0
             await pilot.press("q")
 

@@ -32,6 +32,8 @@ MAX_COL_CAP = 16_384
 ROW_COUNT_SCAN_LIMIT = 10_000
 MAX_SHARED_STRINGS = 5_000_000
 MAX_TOTAL_CELLS = 10_000_000
+MAX_ROW_ELEMENTS = 500_000
+MAX_SI_ELEMENTS = 100_000
 SST_AMPLIFICATION_THRESHOLD_CHARS = 16 * 1024 * 1024
 MAX_SST_EXPANSION_RATIO = 100.0
 MAX_OUTPUT_CHARS = 256 * 1024 * 1024
@@ -311,17 +313,34 @@ def _load_needed_shared_strings(
     found: dict[int, str] = {}
     si_index = 0
     sst_root: ET.Element | None = None
+    ancestors: list[ET.Element] = []
+    in_si = False
+    si_elems = 0
 
     for event, elem, depth in pkg.iterparse_xml(
         sst_path, max_bytes=MAX_STREAM_PART_BYTES
     ):
         tag = local_tag(elem.tag)
         if event == "start":
+            ancestors.append(elem)
             if depth == 1:
                 sst_root = elem
+            elif depth == 2 and tag == "si":
+                in_si = True
+                si_elems = 0
+            elif in_si:
+                si_elems += 1
+                if si_elems > MAX_SI_ELEMENTS:
+                    raise UnsafeArchiveError(
+                        "Shared string entry exceeds safe element count limit."
+                    )
             continue
 
+        ancestors.pop()
+        parent = ancestors[-1] if ancestors else None
+
         if depth == 2 and tag == "si":
+            in_si = False
             if si_index in needed:
                 found[si_index] = escape_cell(_extract_si_text(elem))
             elem.clear()
@@ -334,6 +353,10 @@ def _load_needed_shared_strings(
                 raise UnsafeArchiveError(
                     "Shared strings table exceeds safe size limit."
                 )
+        elif not in_si and depth >= 2:
+            elem.clear()
+            if parent is not None and len(parent) >= 512:
+                parent.clear()
 
     return found
 
@@ -474,7 +497,10 @@ def _read_sheet(
 ) -> _SheetData:
     data = _SheetData(name=sheet_name)
     sheet_data_elem: ET.Element | None = None
-    in_sheet_data = False
+    sheet_data_depth: int | None = None
+    in_row = False
+    row_elems = 0
+    ancestors: list[ET.Element] = []
     prev_sheet_row = 0
     first_used_row: int | None = None
     prev_nonempty_phys = 0
@@ -485,22 +511,48 @@ def _read_sheet(
         tag = local_tag(elem.tag)
 
         if event == "start":
-            if not in_sheet_data and tag == "sheetData":
-                in_sheet_data = True
-                sheet_data_elem = elem
+            ancestors.append(elem)
+            if sheet_data_depth is None:
+                if tag == "sheetData":
+                    sheet_data_depth = depth
+                    sheet_data_elem = elem
+            elif not in_row:
+                if depth == sheet_data_depth + 1 and tag == "row":
+                    in_row = True
+                    row_elems = 0
+            else:
+                row_elems += 1
+                if row_elems > MAX_ROW_ELEMENTS:
+                    raise UnsafeArchiveError(
+                        "Worksheet row exceeds safe element count limit."
+                    )
             continue
 
         # event == "end"
-        if not in_sheet_data:
-            if depth == 2:
+        ancestors.pop()
+        parent = ancestors[-1] if ancestors else None
+
+        if sheet_data_depth is None:
+            if depth >= 2:
                 elem.clear()
+                if parent is not None and len(parent) >= 512:
+                    parent.clear()
             continue
 
-        if tag == "sheetData":
+        if depth == sheet_data_depth and tag == "sheetData":
             break
 
-        if tag != "row":
+        if not in_row:
+            if depth > sheet_data_depth:
+                elem.clear()
+                if parent is not None and len(parent) >= 512:
+                    parent.clear()
             continue
+
+        if depth != sheet_data_depth + 1 or tag != "row":
+            continue
+
+        in_row = False
 
         sheet_row = _row_index_from_elem(elem, prev_sheet_row)
         prev_sheet_row = sheet_row

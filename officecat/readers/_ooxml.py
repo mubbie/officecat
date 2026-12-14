@@ -20,7 +20,11 @@ MAX_XML_PART_BYTES = 100 * 1024 * 1024  # 100 MiB for non-streaming XML parts
 MAX_STREAM_PART_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB hard streaming cap
 MAX_TOTAL_XML_BYTES = 512 * 1024 * 1024  # 512 MiB total non-streaming XML budget
 RATIO_THRESHOLD_BYTES = 10 * 1024 * 1024  # Apply ratio guard above 10 MiB
-MAX_COMPRESSION_RATIO = 1000.0
+MAX_COMPRESSION_RATIO = 100.0  # Whole-tree / non-streamed XML parts
+MAX_DOCX_COMPRESSION_RATIO = 350.0  # Streamed word/document.xml (e.g. blank forms)
+MAX_STREAM_COMPRESSION_RATIO = 1000.0  # Streamed xlsx worksheets & sharedStrings
+MAX_XML_TOKEN_BYTES = 2 * 1024 * 1024  # Max bytes between consecutive '<' chars
+MAX_PARSE_XML_ELEMENTS = 500_000  # Max elements for whole-tree parse_xml()
 MAX_PROLOG_BYTES = 64 * 1024
 MAX_XML_DEPTH = 128
 
@@ -115,6 +119,14 @@ def _is_streamable_xml(lower_name: str) -> bool:
         lower_name.startswith("xl/worksheets/")
         or lower_name == "xl/sharedstrings.xml"
     )
+
+
+def _max_ratio_for_member(lower_name: str) -> float:
+    if _is_streamable_xml(lower_name):
+        return MAX_STREAM_COMPRESSION_RATIO
+    if lower_name == "word/document.xml":
+        return MAX_DOCX_COMPRESSION_RATIO
+    return MAX_COMPRESSION_RATIO
 
 
 class _MismatchedZipMemberStream:
@@ -319,6 +331,8 @@ class OoxmlPackage:
         member_name: str,
         *,
         max_bytes: int = MAX_XML_PART_BYTES,
+        max_ratio: float | None = None,
+        max_token_bytes: int = MAX_XML_TOKEN_BYTES,
     ) -> BoundedXmlStream:
         info = self.get_info(member_name)
         if info is None:
@@ -351,10 +365,15 @@ class OoxmlPackage:
         except (OSError, NotImplementedError, zlib.error) as e:
             raise InvalidArchiveError(str(e)) from e
         effective_comp = min(max(info.compress_size, 1), self._archive_size)
+        if max_ratio is None:
+            lower = _normalize_zip_path(info.filename).lower()
+            max_ratio = _max_ratio_for_member(lower)
         return BoundedXmlStream(
             raw,
             compress_size=effective_comp,
             max_bytes=max_bytes,
+            max_ratio=max_ratio,
+            max_token_bytes=max_token_bytes,
         )
 
     def parse_xml(
@@ -362,14 +381,27 @@ class OoxmlPackage:
         member_name: str,
         *,
         max_bytes: int = MAX_XML_PART_BYTES,
+        max_elements: int | None = None,
     ) -> ET.Element:
         """Parse a bounded XML part into an ElementTree root with depth/DTD guards."""
+        elem_limit = (
+            MAX_PARSE_XML_ELEMENTS if max_elements is None else max_elements
+        )
         root: ET.Element | None = None
+        elem_count = 0
         for event, elem, depth in self.iterparse_xml(
-            member_name, max_bytes=max_bytes
+            member_name,
+            max_bytes=max_bytes,
+            max_ratio=MAX_COMPRESSION_RATIO,
         ):
-            if event == "start" and depth == 1 and root is None:
-                root = elem
+            if event == "start":
+                elem_count += 1
+                if elem_count > elem_limit:
+                    raise UnsafeArchiveError(
+                        "XML part exceeds safe element count limit."
+                    )
+                if depth == 1 and root is None:
+                    root = elem
         if root is None:
             raise InvalidArchiveError(f"Empty XML part: {member_name}")
         return root
@@ -379,10 +411,13 @@ class OoxmlPackage:
         member_name: str,
         *,
         max_bytes: int = MAX_STREAM_PART_BYTES,
+        max_ratio: float | None = None,
     ) -> Iterator[tuple[str, ET.Element, int]]:
         """Stream-parse an XML part yielding (event, elem, depth) safely."""
         depth = 0
-        with self.open_xml_stream(member_name, max_bytes=max_bytes) as stream:
+        with self.open_xml_stream(
+            member_name, max_bytes=max_bytes, max_ratio=max_ratio
+        ) as stream:
             try:
                 for event, elem in ET.iterparse(stream, events=("start", "end")):
                     if event == "start":
@@ -527,8 +562,25 @@ def _scan_xml_prolog(buf: bytes) -> str:
     return "need_more"
 
 
+def _detect_lt_needle(buf: bytes) -> bytes:
+    """Return the byte representation of '<' for the XML stream's encoding."""
+    if buf.startswith(b"\xff\xfe\x00\x00"):
+        return b"<\x00\x00\x00"
+    if buf.startswith(b"\x00\x00\xfe\xff"):
+        return b"\x00\x00\x00<"
+    if buf.startswith(b"\xff\xfe"):
+        return b"<\x00"
+    if buf.startswith(b"\xfe\xff"):
+        return b"\x00<"
+    if len(buf) >= 2 and buf[0] == 0 and buf[1] in (0x3C, 0x20, 0x09, 0x0A, 0x0D):
+        return b"\x00<"
+    if len(buf) >= 2 and buf[1] == 0 and buf[0] in (0x3C, 0x20, 0x09, 0x0A, 0x0D):
+        return b"<\x00"
+    return b"<"
+
+
 class BoundedXmlStream:
-    """File-like wrapper bounding decompressed bytes, ratio, and XML DTDs."""
+    """File-like wrapper bounding decompressed bytes, ratio, token span, and DTDs."""
 
     def __init__(
         self,
@@ -536,13 +588,20 @@ class BoundedXmlStream:
         *,
         compress_size: int,
         max_bytes: int,
+        max_ratio: float = MAX_COMPRESSION_RATIO,
+        max_token_bytes: int = MAX_XML_TOKEN_BYTES,
     ) -> None:
         self._raw = raw
         self._compress_size = max(compress_size, 1)
         self._max_bytes = max_bytes
+        self._max_ratio = max_ratio
+        self._max_token_bytes = max_token_bytes
         self._total_read = 0
         self._prolog_done = False
         self._prolog_buf = bytearray()
+        self._lt_needle: bytes | None = None
+        self._lt_tail = b""
+        self._bytes_since_lt = 0
 
     def __enter__(self) -> BoundedXmlStream:
         return self
@@ -552,6 +611,79 @@ class BoundedXmlStream:
 
     def close(self) -> None:
         self._raw.close()
+
+    def _check_token_span(self, chunk: bytes) -> None:
+        limit = self._max_token_bytes
+        if limit <= 0:
+            return
+        needle = self._lt_needle or b"<"
+        nlen = len(needle)
+        if nlen == 1:
+            clen = len(chunk)
+            if clen <= limit:
+                last_lt = chunk.rfind(needle)
+                if last_lt == -1:
+                    self._bytes_since_lt += clen
+                    if self._bytes_since_lt > limit:
+                        raise UnsafeArchiveError(
+                            "XML text or tag exceeds safe size limit."
+                        )
+                else:
+                    if self._bytes_since_lt + last_lt > limit:
+                        first_lt = chunk.find(needle)
+                        if self._bytes_since_lt + first_lt > limit:
+                            raise UnsafeArchiveError(
+                                "XML text or tag exceeds safe size limit."
+                            )
+                    self._bytes_since_lt = clen - last_lt - 1
+            else:
+                pos = 0
+                while True:
+                    idx = chunk.find(needle, pos)
+                    if idx == -1:
+                        self._bytes_since_lt += clen - pos
+                        if self._bytes_since_lt > limit:
+                            raise UnsafeArchiveError(
+                                "XML text or tag exceeds safe size limit."
+                            )
+                        break
+                    if self._bytes_since_lt + (idx - pos) > limit:
+                        raise UnsafeArchiveError(
+                            "XML text or tag exceeds safe size limit."
+                        )
+                    self._bytes_since_lt = 0
+                    pos = idx + 1
+            return
+
+        combined = self._lt_tail + chunk
+        tail_len = len(self._lt_tail)
+        pos = 0
+        found_any = False
+        while True:
+            idx = combined.find(needle, pos)
+            if idx == -1:
+                break
+            if not found_any:
+                span = self._bytes_since_lt + max(0, idx - tail_len)
+                found_any = True
+            else:
+                span = idx - pos
+            if span > limit:
+                raise UnsafeArchiveError(
+                    "XML text or tag exceeds safe size limit."
+                )
+            self._bytes_since_lt = 0
+            pos = idx + nlen
+        if not found_any:
+            self._bytes_since_lt += len(chunk)
+        else:
+            self._bytes_since_lt = len(combined) - pos
+        if self._bytes_since_lt > limit:
+            raise UnsafeArchiveError(
+                "XML text or tag exceeds safe size limit."
+            )
+        keep = nlen - 1
+        self._lt_tail = combined[-keep:] if len(combined) >= keep else combined
 
     def read(self, size: int = -1) -> bytes:
         try:
@@ -579,7 +711,7 @@ class BoundedXmlStream:
             )
         if (
             self._total_read > RATIO_THRESHOLD_BYTES
-            and (self._total_read / self._compress_size) > MAX_COMPRESSION_RATIO
+            and (self._total_read / self._compress_size) > self._max_ratio
         ):
             raise UnsafeArchiveError(
                 "Archive exceeds safe decompression ratio (possible zip bomb)."
@@ -587,12 +719,16 @@ class BoundedXmlStream:
 
         if not self._prolog_done:
             self._prolog_buf.extend(chunk)
+            if self._lt_needle is None and len(self._prolog_buf) >= 4:
+                self._lt_needle = _detect_lt_needle(bytes(self._prolog_buf[:4]))
             state = _scan_xml_prolog(bytes(self._prolog_buf))
             if state == "done":
                 self._prolog_done = True
                 self._prolog_buf.clear()
             elif len(self._prolog_buf) > MAX_PROLOG_BYTES:
                 raise UnsafeArchiveError("XML prolog exceeds safe size limit.")
+
+        self._check_token_span(chunk)
 
         return chunk
 
@@ -649,6 +785,8 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
 
         lower_names: set[str] = set()
         total_nonstream_xml_uncomp = 0
+        total_dom_xml_uncomp = 0
+        total_dom_xml_comp = 0
         total_all_xml_uncomp = 0
         total_all_xml_comp = 0
 
@@ -667,6 +805,7 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
             max_part = (
                 MAX_STREAM_PART_BYTES if streamable else MAX_XML_PART_BYTES
             )
+            max_ratio = _max_ratio_for_member(lower)
             if info.file_size > max_part:
                 raise UnsafeArchiveError(
                     "Archive XML part exceeds safe decompression size limit."
@@ -674,13 +813,16 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
             eff_comp = min(max(info.compress_size, 1), archive_size)
             if (
                 info.file_size > RATIO_THRESHOLD_BYTES
-                and (info.file_size / eff_comp) > MAX_COMPRESSION_RATIO
+                and (info.file_size / eff_comp) > max_ratio
             ):
                 raise UnsafeArchiveError(
                     "Archive exceeds safe decompression ratio (possible zip bomb)."
                 )
             if not streamable:
                 total_nonstream_xml_uncomp += info.file_size
+                if lower != "word/document.xml":
+                    total_dom_xml_uncomp += info.file_size
+                    total_dom_xml_comp += eff_comp
             total_all_xml_uncomp += info.file_size
             total_all_xml_comp += eff_comp
 
@@ -688,10 +830,19 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
             raise UnsafeArchiveError(
                 "Archive total XML size exceeds safe decompression limit."
             )
+        eff_dom_comp = min(max(total_dom_xml_comp, 1), archive_size)
+        if (
+            total_dom_xml_uncomp > RATIO_THRESHOLD_BYTES
+            and (total_dom_xml_uncomp / eff_dom_comp) > MAX_COMPRESSION_RATIO
+        ):
+            raise UnsafeArchiveError(
+                "Archive exceeds safe decompression ratio (possible zip bomb)."
+            )
         eff_total_comp = min(max(total_all_xml_comp, 1), archive_size)
         if (
             total_all_xml_uncomp > RATIO_THRESHOLD_BYTES
-            and (total_all_xml_uncomp / eff_total_comp) > MAX_COMPRESSION_RATIO
+            and (total_all_xml_uncomp / eff_total_comp)
+            > MAX_STREAM_COMPRESSION_RATIO
         ):
             raise UnsafeArchiveError(
                 "Archive exceeds safe decompression ratio (possible zip bomb)."

@@ -98,10 +98,21 @@ def _load_style_map(pkg: OoxmlPackage, doc_path: str) -> dict[str, str]:
         return {}
 
     styles: dict[str, str] = {}
-    for event, elem, _depth in pkg.iterparse_xml(
+    ancestors: list[ET.Element] = []
+    in_style = False
+    for event, elem, depth in pkg.iterparse_xml(
         styles_path, max_bytes=MAX_XML_PART_BYTES
     ):
-        if event == "end" and local_tag(elem.tag) == "style":
+        tag = local_tag(elem.tag)
+        if event == "start":
+            ancestors.append(elem)
+            if depth == 2 and tag == "style":
+                in_style = True
+            continue
+        ancestors.pop()
+        parent = ancestors[-1] if ancestors else None
+        if depth == 2 and tag == "style":
+            in_style = False
             style_id: str | None = None
             for k, v in elem.attrib.items():
                 if local_tag(k) == "styleId":
@@ -116,6 +127,12 @@ def _load_style_map(pkg: OoxmlPackage, doc_path: str) -> dict[str, str]:
                                 break
                         break
             elem.clear()
+            if parent is not None and len(parent) >= 512:
+                parent.clear()
+        elif not in_style and depth >= 2:
+            elem.clear()
+            if parent is not None and len(parent) >= 512:
+                parent.clear()
     return styles
 
 
@@ -431,6 +448,7 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
             body_elem: ET.Element | None = None
             table_depth = 0
             container_depths: list[int] = []
+            ancestors: list[ET.Element] = []
 
             for event, elem, depth in pkg.iterparse_xml(
                 doc_path, max_bytes=MAX_XML_PART_BYTES
@@ -438,6 +456,7 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                 tag = local_tag(elem.tag)
 
                 if event == "start":
+                    ancestors.append(elem)
                     if body_depth is None:
                         if tag == "body":
                             body_depth = depth
@@ -460,7 +479,13 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                     continue
 
                 # event == "end"
+                ancestors.pop()
+                parent = ancestors[-1] if ancestors else None
                 if body_depth is None:
+                    if depth >= 2:
+                        elem.clear()
+                        if parent is not None and len(parent) >= 512:
+                            parent.clear()
                     continue
 
                 if depth == body_depth and tag == "body":
@@ -491,6 +516,13 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                             elem, max_lines=remaining
                         )
                         elem.clear()
+                        if (
+                            body_elem is not None
+                            and len(container_depths) == 1
+                            and depth == body_depth + 1
+                            and len(body_elem) >= 256
+                        ):
+                            body_elem.clear()
                         if md_table:
                             if blocks:
                                 line_count += 1
@@ -508,6 +540,13 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                 ):
                     para_blocks = _format_paragraph_blocks(elem, styles)
                     elem.clear()
+                    if (
+                        body_elem is not None
+                        and len(container_depths) == 1
+                        and depth == body_depth + 1
+                        and len(body_elem) >= 256
+                    ):
+                        body_elem.clear()
 
                     hit_head = False
                     for block in para_blocks:

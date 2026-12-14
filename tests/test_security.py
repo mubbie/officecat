@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import random
 import string
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -114,7 +116,8 @@ def test_bounded_stream_catches_lying_zip_header_ratio() -> None:
                 return hdr
             k = min(n if n and n > 0 else 65536, self._rem)
             self._rem -= k
-            return b"A" * k
+            unit = b"<a/>"
+            return (unit * (k // len(unit) + 1))[:k]
 
     stream = BoundedXmlStream(
         _ExpandingStream(20 * 1024 * 1024),
@@ -124,6 +127,240 @@ def test_bounded_stream_catches_lying_zip_header_ratio() -> None:
     with pytest.raises(UnsafeArchiveError, match="ratio"):
         while stream.read(16384):
             pass
+
+
+def test_bounded_stream_caps_giant_xml_text_whitespace_and_utf16() -> None:
+    class _RunStream(io.RawIOBase):
+        def __init__(self, prefix: bytes, unit: bytes, total: int) -> None:
+            self._prefix = prefix
+            self._unit = unit
+            self._rem = total
+
+        def read(self, n: int = -1) -> bytes:
+            if self._prefix:
+                out = self._prefix
+                self._prefix = b""
+                return out
+            if self._rem <= 0:
+                return b""
+            k = min(n if n and n > 0 else 65536, self._rem)
+            self._rem -= k
+            return (self._unit * (k // len(self._unit) + 1))[:k]
+
+    # UTF-8 giant text run (> 2 MiB between consecutive '<')
+    s_text = BoundedXmlStream(
+        _RunStream(b'<?xml version="1.0"?><t>', b"A", 5 * 1024 * 1024),
+        compress_size=1024 * 1024,
+        max_bytes=100 * 1024 * 1024,
+    )
+    with pytest.raises(UnsafeArchiveError, match="text or tag"):
+        while s_text.read(16384):
+            pass
+
+    # UTF-16LE giant run containing 0x3C high bytes (U+3C41 = b"\x41\x3c")
+    s_u16 = BoundedXmlStream(
+        _RunStream(
+            '<?xml version="1.0" encoding="UTF-16"?><t>'.encode("utf-16-le"),
+            b"\x41\x3c",
+            5 * 1024 * 1024,
+        ),
+        compress_size=1024 * 1024,
+        max_bytes=100 * 1024 * 1024,
+    )
+    with pytest.raises(UnsafeArchiveError, match="text or tag"):
+        while s_u16.read(16384):
+            pass
+
+
+def test_xlsx_giant_cell_whitespace_and_styles_bombs_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import officecat.readers._ooxml as ooxml
+
+    # 1. Giant inlineStr cell (> 2 MiB) rejected with low ratio
+    inline_bomb = tmp_path / "giant_inline.xlsx"
+    noise_chunk = (b"ABCDEFGH" * (512 * 1024))  # 4 MiB
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        inline_bomb, "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/worksheets/sheet1.xml":
+                zout.writestr(
+                    item.filename,
+                    b'<?xml version="1.0"?><worksheet '
+                    b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>'
+                    + noise_chunk
+                    + b"</t></is></c></row></sheetData></worksheet>",
+                )
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    with pytest.raises(SystemExit) as exc:
+        convert(inline_bomb, sheet="1")
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err
+    assert "size limit" in err
+
+    # 2. Giant whitespace inside sheetData rejected
+    ws_space = tmp_path / "giant_space.xlsx"
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        ws_space, "w", compression=zipfile.ZIP_STORED
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/worksheets/sheet1.xml":
+                zout.writestr(
+                    item.filename,
+                    b'<?xml version="1.0"?><worksheet '
+                    b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    b"<sheetData>"
+                    + (b" " * (3 * 1024 * 1024))
+                    + b"</sheetData></worksheet>",
+                )
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    with pytest.raises(SystemExit) as exc:
+        convert(ws_space, sheet="1")
+    assert exc.value.code == 3
+    assert "rejected for safety" in capsys.readouterr().err.lower()
+
+    # 3. Non-streamed styles.xml with ratio > 100x rejected even below 1000x
+    styles_ratio_bomb = tmp_path / "styles_ratio.xlsx"
+    # ~12 MiB of repetitive <x/> compresses > 300:1 (below 1000x, above 100x)
+    styles_xml = (
+        b'<?xml version="1.0"?><styleSheet '
+        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><extLst>'
+        + (b"<x/>" * (3 * 1024 * 1024))
+        + b'</extLst><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>'
+    )
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        styles_ratio_bomb, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/styles.xml":
+                zout.writestr(item.filename, styles_xml)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    with pytest.raises(SystemExit) as exc:
+        convert(styles_ratio_bomb)
+    assert exc.value.code == 3
+    assert "ratio" in capsys.readouterr().err.lower()
+
+    # 4. Whole-tree parse_xml enforces element count cap even at low ratio
+    monkeypatch.setattr(ooxml, "MAX_PARSE_XML_ELEMENTS", 200)
+    styles_elem_bomb = tmp_path / "styles_elems.xlsx"
+    small_styles = (
+        b'<?xml version="1.0"?><styleSheet '
+        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><extLst>'
+        + (b"<x/>" * 500)
+        + b'</extLst><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>'
+    )
+    _replace_zip_member(
+        FIXTURES / "sample.xlsx", styles_elem_bomb, "xl/styles.xml", small_styles
+    )
+    with pytest.raises(SystemExit) as exc:
+        convert(styles_elem_bomb)
+    assert exc.value.code == 3
+    assert "element count" in capsys.readouterr().err.lower()
+
+
+def test_xlsx_unknown_sibling_elements_cleared_without_memory_growth(
+    tmp_path: Path,
+) -> None:
+    # Many non-<row> / non-<si> elements before and inside sheetData and sst
+    # must be cleared on the fly and still produce correct output.
+    junk = "<x/>" * 5000
+    p = tmp_path / "junk_siblings.xlsx"
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        p, "w"
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/worksheets/sheet1.xml":
+                zout.writestr(
+                    item.filename,
+                    '<?xml version="1.0"?><worksheet '
+                    'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    f"{junk}<sheetData>{junk}"
+                    '<row r="1"><c r="A1" t="s"><v>0</v></c></row>'
+                    f"{junk}"
+                    '<row r="2"><c r="A2"><v>42</v></c></row>'
+                    "</sheetData></worksheet>",
+                )
+            elif item.filename != "xl/sharedStrings.xml":
+                zout.writestr(item, zin.read(item.filename))
+        zout.writestr(
+            "xl/sharedStrings.xml",
+            '<?xml version="1.0"?><sst '
+            'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f"{junk}<si><t>Header</t></si>{junk}</sst>",
+        )
+
+    md = convert(p, sheet="1")
+    assert "| Header |" in md
+    assert "| 42 |" in md
+
+
+def test_memory_bomb_subprocess_bounded_rss(tmp_path: Path) -> None:
+    # Generate a 64 MiB deflated inlineStr bomb with low enough ratio (< 1000x)
+    # to pass header ratio checks and verify the CLI rejects it in a fresh
+    # subprocess with bounded RSS (< 200 MB).
+    rng = random.Random(1)
+    chunk_ba = bytearray(b"A" * (1024 * 1024))
+    for i in range(0, len(chunk_ba), 4000):
+        chunk_ba[i] = rng.choice(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    chunk = bytes(chunk_ba)
+
+    bomb = tmp_path / "inline_64m.xlsx"
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        bomb, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "xl/worksheets/sheet1.xml":
+                with zout.open(item.filename, "w") as out:
+                    out.write(
+                        b'<?xml version="1.0"?><worksheet '
+                        b'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                        b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>'
+                    )
+                    for _ in range(64):
+                        out.write(chunk)
+                    out.write(b"</t></is></c></row></sheetData></worksheet>")
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    script = (
+        "import subprocess, sys\n"
+        "entry = 'from officecat.cli import cli_entry; cli_entry()'\n"
+        "p = subprocess.run(\n"
+        "    [sys.executable, '-c', entry, sys.argv[1], '--plain'],\n"
+        "    capture_output=True, text=True,\n"
+        ")\n"
+        "rss_mb = 0.0\n"
+        "try:\n"
+        "    import resource\n"
+        "    ru = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
+        "    div = (1024 * 1024) if sys.platform == 'darwin' else 1024\n"
+        "    rss_mb = ru.ru_maxrss / div\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "print(f'{p.returncode}|{rss_mb:.1f}|{p.stderr.strip()}')\n"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script, str(bomb)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    rc_s, rss_s, err = res.stdout.strip().split("|", 2)
+    assert int(rc_s) == 3
+    assert "rejected for safety" in err.lower()
+    assert "text or tag" in err.lower()
+    if sys.platform != "win32":
+        assert float(rss_s) < 200.0
 
 
 def test_legitimate_high_ratio_blank_form_docx_allowed(tmp_path: Path) -> None:

@@ -570,6 +570,61 @@ def test_zip_mismatch_fallback_enforces_file_size_and_total_budget(
             pkg.parse_xml("xl/styles.xml")
 
 
+def test_zip_mismatch_fallback_rejects_reads_into_central_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import zlib
+
+    # Place xl/worksheets/sheet1.xml LAST (stored), flip local header name,
+    # and extend central-dir compress_size/file_size into the central directory
+    # with a forged CRC covering those CD bytes.
+    sheet_name = "xl/worksheets/sheet1.xml"
+    p_base = tmp_path / "ordered.xlsx"
+    with zipfile.ZipFile(FIXTURES / "sample.xlsx", "r") as zin, zipfile.ZipFile(
+        p_base, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        sheet_bytes = zin.read(sheet_name)
+        for item in zin.infolist():
+            if item.filename != sheet_name:
+                zout.writestr(item, zin.read(item.filename))
+        zi = zipfile.ZipInfo(sheet_name)
+        zi.compress_type = zipfile.ZIP_STORED
+        zout.writestr(zi, sheet_bytes)
+
+    blob = bytearray(p_base.read_bytes())
+    with zipfile.ZipFile(p_base, "r") as zf:
+        info = zf.getinfo(sheet_name)
+    off = info.header_offset
+    nlen = struct.unpack_from("<H", blob, off + 26)[0]
+    elen = struct.unpack_from("<H", blob, off + 28)[0]
+    # Mismatch local filename
+    blob[off + 30 + nlen - 1] = ord("L")
+    data_off = off + 30 + nlen + elen
+    extra = 64
+
+    cd_pos = blob.find(b"PK\x01\x02")
+    found = False
+    while cd_pos != -1:
+        cnlen = struct.unpack_from("<H", blob, cd_pos + 28)[0]
+        if blob[cd_pos + 46 : cd_pos + 46 + cnlen] == sheet_name.encode():
+            new_sz = info.compress_size + extra
+            struct.pack_into("<I", blob, cd_pos + 20, new_sz)
+            struct.pack_into("<I", blob, cd_pos + 24, new_sz)
+            forged_crc = zlib.crc32(bytes(blob[data_off : data_off + new_sz]))
+            struct.pack_into("<I", blob, cd_pos + 16, forged_crc)
+            found = True
+            break
+        cd_pos = blob.find(b"PK\x01\x02", cd_pos + 4)
+    assert found
+
+    p_cd = tmp_path / "mm_stored_reads_cd.xlsx"
+    p_cd.write_bytes(bytes(blob))
+    with pytest.raises(SystemExit) as exc:
+        convert(p_cd, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+
 def test_xlsx_shared_string_amplification_bomb_rejected_fast(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

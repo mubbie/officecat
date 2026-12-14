@@ -336,15 +336,20 @@ class OoxmlPackage:
             off = info.header_offset
             offsets.append(off)
             self._offset_counts[off] = self._offset_counts.get(off, 0) + 1
+        raw_start_dir = getattr(zf, "start_dir", None)
+        if isinstance(raw_start_dir, int) and 0 <= raw_start_dir <= self.archive_size:
+            self._data_end = raw_start_dir
+        else:
+            self._data_end = self.archive_size
         sorted_unique = sorted(set(offsets))
         self._end_offsets: dict[int, int] = {}
         for idx, off in enumerate(sorted_unique):
             nxt = (
                 sorted_unique[idx + 1]
                 if idx + 1 < len(sorted_unique)
-                else self.archive_size
+                else self._data_end
             )
-            self._end_offsets[off] = min(nxt, self.archive_size)
+            self._end_offsets[off] = min(nxt, self._data_end)
 
     def __enter__(self) -> OoxmlPackage:
         return self
@@ -401,7 +406,7 @@ class OoxmlPackage:
                 and self._offset_counts.get(info.header_offset, 0) == 1
             ):
                 end_off = self._end_offsets.get(
-                    info.header_offset, self.archive_size
+                    info.header_offset, self._data_end
                 )
                 raw = _MismatchedZipMemberStream(  # type: ignore[assignment]
                     self._path, info, end_offset=end_off

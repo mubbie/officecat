@@ -32,6 +32,9 @@ MAX_COL_CAP = 16_384
 ROW_COUNT_SCAN_LIMIT = 10_000
 MAX_SHARED_STRINGS = 5_000_000
 MAX_TOTAL_CELLS = 10_000_000
+SST_AMPLIFICATION_THRESHOLD_CHARS = 16 * 1024 * 1024
+MAX_SST_EXPANSION_RATIO = 100.0
+MAX_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _BUILTIN_DATE_FMTS = {
     14, 15, 16, 17, 27, 28, 29, 30, 31, 36,
@@ -43,6 +46,8 @@ _BUILTIN_DATETIME_FMTS = {22}
 _QUOTED_OR_ESCAPED_RE = re.compile(r'"[^"]*"|\\.|_.|\*.')
 _BRACKET_RE = re.compile(r"\[[^\]]*\]")
 _DURATION_RE = re.compile(r"\[[hms]+\]", re.IGNORECASE)
+_AMPM_RE = re.compile(r"am/pm|a/p", re.IGNORECASE)
+_DT_TOKEN_RE = re.compile(r"y+|d+|m+|h+|s+")
 
 # Cell values collected during pass 1: either resolved text or ("sst", index).
 _CellToken = str | tuple[str, int]
@@ -83,6 +88,42 @@ def _col_index_from_ref(ref: str) -> int | None:
     return col - 1
 
 
+def _row_index_from_ref(ref: str) -> int | None:
+    """Parse 1-based row index from an A1-style cell reference."""
+    digits_start = 0
+    for ch in ref:
+        o = ord(ch)
+        if 65 <= o <= 90 or 97 <= o <= 122:
+            digits_start += 1
+        else:
+            break
+    if digits_start == 0 or digits_start >= len(ref):
+        return None
+    tail = ref[digits_start:]
+    if not tail.isascii() or not tail.isdigit():
+        return None
+    val = int(tail)
+    return val if val >= 1 else None
+
+
+def _row_index_from_elem(row_elem: ET.Element, prev_sheet_row: int) -> int:
+    """Determine the strictly increasing 1-based sheet row index for <row>."""
+    r_attr = row_elem.get("r")
+    if r_attr and r_attr.isascii() and r_attr.isdigit():
+        r_val = int(r_attr)
+        if r_val > prev_sheet_row:
+            return r_val
+    for child in row_elem:
+        if local_tag(child.tag) == "c":
+            ref = child.get("r")
+            if ref:
+                r_val_opt = _row_index_from_ref(ref)
+                if r_val_opt is not None and r_val_opt > prev_sheet_row:
+                    return r_val_opt
+            break
+    return prev_sheet_row + 1
+
+
 def _classify_format_code(code: str) -> str | None:
     """Classify an Excel custom number format code as date/time/datetime/timedelta."""
     # Only inspect the first (positive) section.
@@ -90,9 +131,26 @@ def _classify_format_code(code: str) -> str | None:
     cleaned = _QUOTED_OR_ESCAPED_RE.sub("", first_section)
     if _DURATION_RE.search(cleaned):
         return "timedelta"
-    cleaned = _BRACKET_RE.sub("", cleaned).lower()
-    has_date = ("y" in cleaned) or ("d" in cleaned)
-    has_time = ("h" in cleaned) or ("s" in cleaned)
+    cleaned = _BRACKET_RE.sub("", cleaned)
+    cleaned = _AMPM_RE.sub("", cleaned).lower()
+    tokens = _DT_TOKEN_RE.findall(cleaned)
+    if not tokens:
+        return None
+    has_date = False
+    has_time = False
+    for idx, tok in enumerate(tokens):
+        ch = tok[0]
+        if ch in ("y", "d"):
+            has_date = True
+        elif ch in ("h", "s"):
+            has_time = True
+        elif ch == "m":
+            prev_is_h = idx > 0 and tokens[idx - 1][0] == "h"
+            next_is_s = idx + 1 < len(tokens) and tokens[idx + 1][0] == "s"
+            if len(tok) <= 2 and (prev_is_h or next_is_s):
+                has_time = True
+            else:
+                has_date = True
     if has_date and has_time:
         return "datetime"
     if has_date:
@@ -144,14 +202,14 @@ def _load_style_date_kinds(
                         nid = int(nid_s)
                     except ValueError:
                         nid = -1
-                    if nid in _BUILTIN_DATE_FMTS:
+                    if nid in custom_fmts:
+                        kind = custom_fmts[nid]
+                    elif nid in _BUILTIN_DATE_FMTS:
                         kind = "date"
                     elif nid in _BUILTIN_TIME_FMTS:
                         kind = "time"
                     elif nid in _BUILTIN_DATETIME_FMTS:
                         kind = "datetime"
-                    elif nid in custom_fmts:
-                        kind = custom_fmts[nid]
                 xf_kinds.append(kind)
 
     return xf_kinds
@@ -165,38 +223,37 @@ def _format_excel_serial(val: float, kind: str, *, date1904: bool) -> str:
     if kind == "timedelta":
         if abs(val) > 3_650_000:
             return _format_cell(val)
-        total_secs = val * 86400.0
-        if abs(total_secs - round(total_secs)) < 1e-3:
-            total_secs = float(round(total_secs))
-        return str(datetime.timedelta(seconds=total_secs))
+        total_ms = round(val * 86_400_000)
+        return str(datetime.timedelta(milliseconds=total_ms))
 
     if val < 0 or val > 2_958_465:
         return _format_cell(val)
 
     whole = int(math.floor(val))
     frac = val - whole
-    secs_float = frac * 86400.0
-    if abs(secs_float - round(secs_float)) < 1e-3:
-        secs_int = int(round(secs_float))
-        micros = 0
-        if secs_int >= 86400:
-            whole += secs_int // 86400
-            secs_int %= 86400
-    else:
-        secs_int = int(secs_float)
-        micros = int(round((secs_float - secs_int) * 1_000_000))
-        if micros >= 1_000_000:
-            micros -= 1_000_000
-            secs_int += 1
-        if secs_int >= 86400:
-            whole += secs_int // 86400
-            secs_int %= 86400
+    # Round fractional days to milliseconds (matching Excel/calamine precision).
+    total_ms = round(frac * 86_400_000)
+    if total_ms >= 86_400_000:
+        whole += total_ms // 86_400_000
+        total_ms %= 86_400_000
 
+    secs_int, millis = divmod(total_ms, 1000)
+    micros = millis * 1000
     hours, rem = divmod(secs_int, 3600)
     minutes, seconds = divmod(rem, 60)
 
-    if kind == "time" and whole == 0:
+    if whole == 0:
         return datetime.time(hours, minutes, seconds, micros).isoformat()
+
+    # Excel's 1900 date system includes the non-existent leap day 1900-02-29
+    # at serial 60; preserve it as a distinct date so 59 and 60 do not collide.
+    if not date1904 and whole == 60:
+        if kind == "date" and secs_int == 0 and micros == 0:
+            return "1900-02-29"
+        return (
+            "1900-02-29T"
+            + datetime.time(hours, minutes, seconds, micros).isoformat()
+        )
 
     try:
         if date1904:
@@ -236,7 +293,7 @@ def _load_needed_shared_strings(
     wb_rels: dict[str, tuple[str, str]],
     needed: set[int],
 ) -> dict[int, str]:
-    """Stream xl/sharedStrings.xml keeping only indices present in `needed`."""
+    """Stream xl/sharedStrings.xml keeping only pre-escaped indices in `needed`."""
     if not needed:
         return {}
 
@@ -266,7 +323,7 @@ def _load_needed_shared_strings(
 
         if depth == 2 and tag == "si":
             if si_index in needed:
-                found[si_index] = _extract_si_text(elem)
+                found[si_index] = escape_cell(_extract_si_text(elem))
             elem.clear()
             if sst_root is not None and len(sst_root) >= 512:
                 sst_root.clear()
@@ -288,6 +345,7 @@ class _SheetData:
     has_header: bool = False
     data_rows: list[dict[int, _CellToken]] = field(default_factory=list)
     total_rows: int = 0
+    last_phys_row: int = 0
     row_count_capped: bool = False
     min_col_kept: int | None = None
     max_col_kept: int = -1
@@ -301,7 +359,6 @@ def _parse_cell_token(
     xf_date_kinds: list[str | None],
     *,
     date1904: bool,
-    needed_sst: set[int],
 ) -> _CellToken | None:
     cell_type = cell_elem.get("t") or ""
     v_text: str | None = None
@@ -330,7 +387,6 @@ def _parse_cell_token(
             return None
         if idx < 0:
             return None
-        needed_sst.add(idx)
         return ("sst", idx)
 
     if cell_type == "b":
@@ -365,6 +421,42 @@ def _parse_cell_token(
     return _format_cell(num)
 
 
+def _record_kept_row(
+    data: _SheetData,
+    row_cells: dict[int, _CellToken],
+    needed_sst: set[int],
+    sst_ref_counts: dict[int, int],
+) -> None:
+    if not row_cells:
+        return
+    kept_min = min(row_cells)
+    kept_max = max(row_cells)
+    if data.min_col_kept is None or kept_min < data.min_col_kept:
+        data.min_col_kept = kept_min
+    if kept_max > data.max_col_kept:
+        data.max_col_kept = kept_max
+    for tok in row_cells.values():
+        if isinstance(tok, tuple):
+            idx = tok[1]
+            needed_sst.add(idx)
+            sst_ref_counts[idx] = sst_ref_counts.get(idx, 0) + 1
+
+
+def _row_has_non_empty_cell(row_elem: ET.Element) -> bool:
+    for c_elem in row_elem:
+        if local_tag(c_elem.tag) != "c":
+            continue
+        for child in c_elem:
+            ctag = local_tag(child.tag)
+            if ctag == "v" and child.text is not None:
+                return True
+            if ctag == "is":
+                for sub in child.iter():
+                    if local_tag(sub.tag) == "t" and sub.text:
+                        return True
+    return False
+
+
 def _read_sheet(
     pkg: OoxmlPackage,
     sheet_name: str,
@@ -377,12 +469,15 @@ def _read_sheet(
     xf_date_kinds: list[str | None],
     date1904: bool,
     needed_sst: set[int],
+    sst_ref_counts: dict[int, int],
     cell_budget: list[int],
 ) -> _SheetData:
     data = _SheetData(name=sheet_name)
     sheet_data_elem: ET.Element | None = None
     in_sheet_data = False
-    non_empty_row_idx = 0
+    prev_sheet_row = 0
+    first_used_row: int | None = None
+    prev_nonempty_phys = 0
 
     for event, elem, depth in pkg.iterparse_xml(
         sheet_path, max_bytes=MAX_STREAM_PART_BYTES
@@ -407,32 +502,27 @@ def _read_sheet(
         if tag != "row":
             continue
 
-        # If we already hit row_cap, we only need to check whether more
-        # non-empty rows exist (up to ROW_COUNT_SCAN_LIMIT).
+        sheet_row = _row_index_from_elem(elem, prev_sheet_row)
+        prev_sheet_row = sheet_row
+
+        # If we already hit row_cap, count remaining physical rows up to the
+        # next non-empty row (up to ROW_COUNT_SCAN_LIMIT).
         if row_cap is not None and len(data.data_rows) >= row_cap:
-            has_any = False
-            for c_elem in elem:
-                if local_tag(c_elem.tag) != "c":
-                    continue
-                for child in c_elem:
-                    ctag = local_tag(child.tag)
-                    if ctag == "v" and child.text is not None:
-                        has_any = True
-                        break
-                    if ctag == "is":
-                        has_any = True
-                        break
-                if has_any:
-                    break
+            has_any = _row_has_non_empty_cell(elem)
             elem.clear()
             if sheet_data_elem is not None and len(sheet_data_elem) >= 512:
                 sheet_data_elem.clear()
-            if has_any:
-                data.total_rows += 1
+            if has_any and first_used_row is not None:
+                phys_row = sheet_row - first_used_row + 1
+                delta = max(phys_row - prev_nonempty_phys, 1)
+                prev_nonempty_phys = phys_row
+                data.last_phys_row = phys_row
+                data.total_rows += delta
                 if stop_at_cap:
                     data.row_count_capped = True
                     break
                 if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                    data.total_rows = ROW_COUNT_SCAN_LIMIT
                     data.row_count_capped = True
                     break
             continue
@@ -454,7 +544,6 @@ def _read_sheet(
                 c_elem,
                 xf_date_kinds,
                 date1904=date1904,
-                needed_sst=needed_sst,
             )
             if tok is None or tok == "":
                 continue
@@ -471,37 +560,81 @@ def _read_sheet(
         if row_max_col < 0:
             continue
 
-        non_empty_row_idx += 1
+        if first_used_row is None:
+            first_used_row = sheet_row
+
+        phys_row = sheet_row - first_used_row + 1
+        data.last_phys_row = phys_row
 
         if headers > 0:
-            if non_empty_row_idx < headers:
+            if phys_row < headers:
+                prev_nonempty_phys = phys_row
                 continue
-            if non_empty_row_idx == headers:
+            if phys_row == headers:
                 data.header_row = row_cells
                 data.has_header = True
                 if row_max_col > data.max_col_seen:
                     data.max_col_seen = row_max_col
-                if row_cells:
-                    kept_min = min(row_cells)
-                    kept_max = max(row_cells)
-                    if data.min_col_kept is None or kept_min < data.min_col_kept:
-                        data.min_col_kept = kept_min
-                    if kept_max > data.max_col_kept:
-                        data.max_col_kept = kept_max
+                _record_kept_row(data, row_cells, needed_sst, sst_ref_counts)
+                prev_nonempty_phys = phys_row
                 continue
+            # If the requested header row fell on an interior blank row,
+            # mark the header as present (synthesized as column letters).
+            if not data.has_header and prev_nonempty_phys < headers < phys_row:
+                data.has_header = True
+                data.header_row = {}
 
         if row_max_col > data.max_col_seen:
             data.max_col_seen = row_max_col
-        if row_cells:
-            kept_min = min(row_cells)
-            kept_max = max(row_cells)
-            if data.min_col_kept is None or kept_min < data.min_col_kept:
-                data.min_col_kept = kept_min
-            if kept_max > data.max_col_kept:
-                data.max_col_kept = kept_max
 
+        # Preserve interior blank rows between the previous non-empty row and
+        # this one, bounded by row_cap and cell_budget.
+        data_start = (headers + 1) if headers > 0 else 1
+        gap_start = max(prev_nonempty_phys + 1, data_start)
+        blank_gap = max(0, phys_row - gap_start)
+        if blank_gap > 0:
+            can_keep = blank_gap
+            if row_cap is not None:
+                can_keep = min(can_keep, max(0, row_cap - len(data.data_rows)))
+            can_keep = min(can_keep, max(0, cell_budget[0]))
+            if can_keep > 0:
+                data.data_rows.extend({} for _ in range(can_keep))
+                data.total_rows += can_keep
+                cell_budget[0] -= can_keep
+            overflow = blank_gap - can_keep
+            if overflow > 0:
+                if row_cap is None or cell_budget[0] <= 0:
+                    data.cells_truncated = True
+                    prev_nonempty_phys = phys_row
+                    break
+                prev_nonempty_phys = phys_row
+                if stop_at_cap:
+                    data.total_rows += 1
+                    data.row_count_capped = True
+                    break
+                data.total_rows += overflow + 1
+                if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                    data.total_rows = ROW_COUNT_SCAN_LIMIT
+                    data.row_count_capped = True
+                    break
+                continue
+
+        if row_cap is not None and len(data.data_rows) >= row_cap:
+            data.total_rows += 1
+            prev_nonempty_phys = phys_row
+            if stop_at_cap:
+                data.row_count_capped = True
+                break
+            if data.total_rows >= ROW_COUNT_SCAN_LIMIT:
+                data.total_rows = ROW_COUNT_SCAN_LIMIT
+                data.row_count_capped = True
+                break
+            continue
+
+        _record_kept_row(data, row_cells, needed_sst, sst_ref_counts)
         data.total_rows += 1
         data.data_rows.append(row_cells)
+        prev_nonempty_phys = phys_row
 
         cell_budget[0] -= max(len(row_cells), 1)
         if cell_budget[0] <= 0:
@@ -561,7 +694,7 @@ def _resolve_token(tok: _CellToken | None, sst: dict[int, str]) -> str:
     if tok is None:
         return ""
     if isinstance(tok, tuple):
-        return escape_cell(sst.get(tok[1], ""))
+        return sst.get(tok[1], "")
     return escape_cell(tok)
 
 
@@ -615,6 +748,7 @@ def to_markdown(
             xf_date_kinds = _load_style_date_kinds(pkg, wb_rels)
             col_cap = MAX_COL_CAP if show_all else DEFAULT_COL_CAP
             needed_sst: set[int] = set()
+            sst_ref_counts: dict[int, int] = {}
             collected: list[_SheetData] = []
             cell_budget = [MAX_TOTAL_CELLS]
             est_lines = 0
@@ -655,6 +789,7 @@ def to_markdown(
                     xf_date_kinds=xf_date_kinds,
                     date1904=date1904,
                     needed_sst=needed_sst,
+                    sst_ref_counts=sst_ref_counts,
                     cell_budget=cell_budget,
                 )
                 collected.append(sdata)
@@ -667,6 +802,19 @@ def to_markdown(
 
             sst_map = _load_needed_shared_strings(pkg, wb_rels, needed_sst)
 
+            sst_expanded_chars = sum(
+                len(sst_map.get(idx, "")) * count
+                for idx, count in sst_ref_counts.items()
+            )
+            if sst_expanded_chars > MAX_OUTPUT_CHARS or (
+                sst_expanded_chars > SST_AMPLIFICATION_THRESHOLD_CHARS
+                and (sst_expanded_chars / pkg.archive_size)
+                > MAX_SST_EXPANSION_RATIO
+            ):
+                raise UnsafeArchiveError(
+                    "Shared strings expansion exceeds safe limit."
+                )
+
             sections: list[str] = []
             for sdata in collected:
                 safe_name = sanitize_inline(sdata.name)
@@ -678,7 +826,14 @@ def to_markdown(
                     continue
 
                 if not sdata.has_header and not sdata.data_rows:
-                    section_lines.append("*Empty sheet.*")
+                    if headers > 0 and sdata.last_phys_row > 0:
+                        unit = "row" if sdata.last_phys_row == 1 else "rows"
+                        section_lines.append(
+                            f"*Header row {headers} is beyond the last row "
+                            f"of data ({sdata.last_phys_row:,} {unit}).*"
+                        )
+                    else:
+                        section_lines.append("*Empty sheet.*")
                     sections.append("\n".join(section_lines))
                     continue
 

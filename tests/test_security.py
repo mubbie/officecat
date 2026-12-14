@@ -255,6 +255,62 @@ def test_zip_local_header_filename_mismatch_tolerated_safely(
     assert "corrupt" in capsys.readouterr().err.lower()
 
 
+def test_xlsx_shared_string_amplification_bomb_rejected_fast(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+    # One 100 KiB shared string referenced 300 times -> ~30 MiB expansion from
+    # a tiny ~2 KiB archive (>100x amplification).
+    rows = "".join(
+        f'<row r="{r}"><c r="A{r}" t="s"><v>0</v></c>'
+        f'<c r="B{r}" t="s"><v>0</v></c></row>'
+        for r in range(1, 151)
+    )
+    p = tmp_path / "sst_bomb.xlsx"
+    with zipfile.ZipFile(
+        p, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="Bomb" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{od_rel}/sharedStrings"'
+            ' Target="sharedStrings.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            f'<sst xmlns="{xl_ns}" count="1" uniqueCount="1">'
+            f"<si><t>{'X' * (100 * 1024)}</t></si></sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>{rows}</sheetData></worksheet>',
+        )
+
+    with pytest.raises(SystemExit) as exc:
+        convert(p)
+    assert exc.value.code == 3
+    err = capsys.readouterr().err.lower()
+    assert "rejected for safety" in err
+    assert "shared strings expansion" in err
+
+
 def test_zip_entry_count_bomb_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

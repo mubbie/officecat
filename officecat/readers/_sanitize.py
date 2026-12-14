@@ -29,7 +29,14 @@ def decode_ooxml_escapes(text: str) -> str:
     """Decode OOXML _xHHHH_ character escapes before sanitizing."""
     if "_x" not in text:
         return text
-    return _OOXML_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    decoded = _OOXML_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    # Re-join UTF-16 surrogate pairs (e.g. _xD83D__xDE00_ -> 😀) and replace
+    # any lone surrogates with U+FFFD so output is always valid UTF-8.
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in decoded):
+        decoded = decoded.encode("utf-16-le", "surrogatepass").decode(
+            "utf-16-le", "replace"
+        )
+    return decoded
 
 
 def strip_ansi_and_controls(text: str, *, allow_newlines: bool = True) -> str:

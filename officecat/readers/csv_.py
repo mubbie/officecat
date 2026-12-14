@@ -300,6 +300,7 @@ def _iter_table_lines(
 
     header_row: list[str] = []
     has_header = False
+    preamble_rows = 0
     buffered_rows: list[list[str]] = []
     total_rows = 0
     row_count_capped = False
@@ -310,6 +311,7 @@ def _iter_table_lines(
         row_len = len(raw_row)
         if headers > 0:
             if i < headers:
+                preamble_rows += 1
                 continue
             if i == headers:
                 if row_len > max_cols_seen:
@@ -389,6 +391,12 @@ def _iter_table_lines(
             break
 
     if not has_header and not buffered_rows:
+        if headers > 0 and preamble_rows > 0:
+            unit = "row" if preamble_rows == 1 else "rows"
+            yield (
+                f"*Header row {headers} is beyond the last row of data "
+                f"({preamble_rows:,} {unit}).*"
+            )
         return
 
     col_count = max(

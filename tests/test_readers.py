@@ -386,6 +386,242 @@ def test_xlsx_types_dates_formulas_merged_sparse_and_phonetic(
     assert "Columns beyond 256 omitted (sheet spans 16,384 columns)." in md_sparse
 
 
+def test_xlsx_physical_headers_blank_rows_and_beyond_data(tmp_path: Path) -> None:
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    p = tmp_path / "blankrows.xlsx"
+    with zipfile.ZipFile(p, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>Title</t></is></c></row>'
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>h1</t></is></c>'
+            '<c r="B3" t="inlineStr"><is><t>h2</t></is></c></row>'
+            '<row r="4"><c r="A4"><v>1</v></c><c r="B4"><v>2</v></c></row>'
+            '<row r="6"><c r="A6"><v>3</v></c><c r="B6"><v>4</v></c></row>'
+            "</sheetData></worksheet>",
+        )
+
+    # Default --headers 1 keeps interior blank rows 2 and 5
+    md1 = convert(p, headers=1)
+    assert md1.splitlines() == [
+        "## Sheet: S",
+        "",
+        "| Title | B |",
+        "| --- | --- |",
+        "|  |  |",
+        "| h1 | h2 |",
+        "| 1 | 2 |",
+        "|  |  |",
+        "| 3 | 4 |",
+    ]
+
+    # --headers 3 counts physical rows (skipping row 1 and blank row 2)
+    md3 = convert(p, headers=3)
+    assert md3.splitlines() == [
+        "## Sheet: S",
+        "",
+        "| h1 | h2 |",
+        "| --- | --- |",
+        "| 1 | 2 |",
+        "|  |  |",
+        "| 3 | 4 |",
+    ]
+
+    # --headers 2 lands on blank row 2 -> synthetic A/B headers, rows 3..6 as data
+    md2 = convert(p, headers=2)
+    assert md2.splitlines() == [
+        "## Sheet: S",
+        "",
+        "| A | B |",
+        "| --- | --- |",
+        "| h1 | h2 |",
+        "| 1 | 2 |",
+        "|  |  |",
+        "| 3 | 4 |",
+    ]
+
+    # --headers beyond last row reports an informative notice instead of empty
+    md20 = convert(p, headers=20)
+    assert md20.splitlines() == [
+        "## Sheet: S",
+        "",
+        "*Header row 20 is beyond the last row of data (6 rows).*",
+    ]
+
+    # CSV behaves identically when --headers N exceeds the row count
+    csv_p = tmp_path / "short.csv"
+    csv_p.write_text("a,b\n1,2\n", encoding="utf-8")
+    assert (
+        convert(csv_p, headers=10)
+        == "*Header row 10 is beyond the last row of data (2 rows).*"
+    )
+
+
+def test_xlsx_dates_month_only_subday_ms_rounding_and_1900_leap_bug(
+    tmp_path: Path,
+) -> None:
+    from officecat.readers.xlsx import _classify_format_code, _format_excel_serial
+
+    # Month-only formats vs minutes adjacent to h/s and AM/PM
+    assert _classify_format_code("mmm") == "date"
+    assert _classify_format_code("mmmm") == "date"
+    assert _classify_format_code("mm-yy") == "date"
+    assert _classify_format_code("mm") == "date"
+    assert _classify_format_code("h:mm") == "time"
+    assert _classify_format_code("mm:ss") == "time"
+    assert _classify_format_code("h:mm AM/PM") == "time"
+    assert _classify_format_code("h AM/PM") == "time"
+    assert _classify_format_code('0.00" m"') is None
+
+    # Serial < 1 with date format prints time-of-day
+    assert _format_excel_serial(0.5, "date", date1904=False) == "12:00:00"
+    assert _format_excel_serial(0.0, "date", date1904=False) == "00:00:00"
+
+    # Millisecond rounding matches Excel/calamine
+    assert (
+        _format_excel_serial(45306.123456789, "datetime", date1904=False)
+        == "2024-01-15T02:57:46.667000"
+    )
+
+    # Excel 1900 leap-year bug: serials 59, 60, 61 stay distinct
+    assert _format_excel_serial(59, "date", date1904=False) == "1900-02-28"
+    assert _format_excel_serial(60, "date", date1904=False) == "1900-02-29"
+    assert (
+        _format_excel_serial(60.5, "datetime", date1904=False)
+        == "1900-02-29T12:00:00"
+    )
+    assert _format_excel_serial(61, "date", date1904=False) == "1900-03-01"
+
+    # End-to-end check with month-only custom format and built-in override
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    p = tmp_path / "dates_edge.xlsx"
+    with zipfile.ZipFile(p, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="Dates" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{od_rel}/styles"'
+            ' Target="styles.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/styles.xml",
+            f'<styleSheet xmlns="{xl_ns}">'
+            '<numFmts count="2">'
+            '<numFmt numFmtId="166" formatCode="mmm"/>'
+            '<numFmt numFmtId="27" formatCode="General"/>'
+            "</numFmts>"
+            '<cellXfs count="4">'
+            '<xf numFmtId="0"/>'
+            '<xf numFmtId="166"/>'
+            '<xf numFmtId="14"/>'
+            '<xf numFmtId="27"/>'
+            "</cellXfs></styleSheet>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>'
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>MonthOnly</t></is></c>'
+            '<c r="B1" t="inlineStr"><is><t>SubDay</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>Leap60</t></is></c>'
+            '<c r="D1" t="inlineStr"><is><t>Override</t></is></c>'
+            "</row>"
+            '<row r="2">'
+            '<c r="A2" s="1"><v>45000</v></c>'
+            '<c r="B2" s="2"><v>0.5</v></c>'
+            '<c r="C2" s="2"><v>60</v></c>'
+            '<c r="D2" s="3"><v>45000</v></c>'
+            "</row></sheetData></worksheet>",
+        )
+
+    md = convert(p)
+    assert "| 2023-03-15 | 12:00:00 | 1900-02-29 | 45000 |" in md
+
+
+def test_xlsx_escaped_surrogate_pairs_and_lone_surrogates(tmp_path: Path) -> None:
+    rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    p = tmp_path / "escapes.xlsx"
+    with zipfile.ZipFile(p, "w") as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{od_rel}/sharedStrings"'
+            ' Target="sharedStrings.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            f'<sst xmlns="{xl_ns}" count="4" uniqueCount="4">'
+            "<si><t>smile _xD83D__xDE00_ end</t></si>"
+            "<si><t>lone _xD800_ x</t></si>"
+            "<si><t>lit _x005F_x0041_ ok</t></si>"
+            "<si><t>esc _x001B_[31mred</t></si>"
+            "</sst>",
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}"><sheetData>'
+            '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+            '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+            "</sheetData></worksheet>",
+        )
+
+    md = convert(p)
+    md.encode("utf-8")  # must contain no raw surrogates
+    assert "| smile 😀 end | lone \ufffd x |" in md
+    assert "| lit _x0041_ ok | esc red |" in md
+
+
 def test_docx_nested_table_and_head_truncation(tmp_path: Path) -> None:
     p = tmp_path / "nested.docx"
     doc = Document()

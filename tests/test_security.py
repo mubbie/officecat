@@ -632,8 +632,8 @@ def test_xlsx_shared_string_amplification_bomb_rejected_fast(
     od_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     xl_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
-    # One 100 KiB shared string referenced 300 times -> ~30 MiB expansion from
-    # a tiny ~2 KiB archive (>100x amplification).
+    # One 1 MiB shared string referenced 300 times -> ~300 MiB expansion
+    # (> 256 MiB MAX_OUTPUT_CHARS) from a tiny compressed archive.
     rows = "".join(
         f'<row r="{r}"><c r="A{r}" t="s"><v>0</v></c>'
         f'<c r="B{r}" t="s"><v>0</v></c></row>'
@@ -666,7 +666,7 @@ def test_xlsx_shared_string_amplification_bomb_rejected_fast(
         zf.writestr(
             "xl/sharedStrings.xml",
             f'<sst xmlns="{xl_ns}" count="1" uniqueCount="1">'
-            f"<si><t>{'X' * (100 * 1024)}</t></si></sst>",
+            f"<si><t>{'X' * (1024 * 1024)}</t></si></sst>",
         )
         zf.writestr(
             "xl/worksheets/sheet1.xml",
@@ -679,6 +679,55 @@ def test_xlsx_shared_string_amplification_bomb_rejected_fast(
     err = capsys.readouterr().err.lower()
     assert "rejected for safety" in err
     assert "shared strings expansion" in err
+
+    # Legitimate compact sheet reusing 20 x 3,000-char strings across 8,000 rows
+    # (~24 MiB output from ~100 KiB file) must succeed under --all and --head.
+    legit = tmp_path / "repeat_3k_8000.xlsx"
+    sst_items = "".join(
+        f"<si><t>{(f'desc-{i}-' * 400)[:3000]}</t></si>" for i in range(20)
+    )
+    legit_rows = "".join(
+        f'<row r="{r}"><c r="A{r}"><v>{r}</v></c>'
+        f'<c r="B{r}" t="s"><v>{(r - 1) % 20}</v></c></row>'
+        for r in range(1, 8001)
+    )
+    with zipfile.ZipFile(
+        legit, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        zf.writestr(
+            "_rels/.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/officeDocument"'
+            ' Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{xl_ns}" xmlns:r="{od_rel}">'
+            '<sheets><sheet name="Data" sheetId="1" r:id="rId1"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            f'<Relationships xmlns="{rel_ns}">'
+            f'<Relationship Id="rId1" Type="{od_rel}/worksheet"'
+            ' Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{od_rel}/sharedStrings"'
+            ' Target="sharedStrings.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            f'<sst xmlns="{xl_ns}" count="20" uniqueCount="20">{sst_items}</sst>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{xl_ns}">'
+            f"<sheetData>{legit_rows}</sheetData></worksheet>",
+        )
+
+    md_all = convert(legit, show_all=True)
+    assert "| 8000 | desc-19-" in md_all
+    md_head = convert(legit, head=6000)
+    assert "| 5990 | desc-" in md_head
 
 
 def test_zip_entry_count_bomb_rejected(

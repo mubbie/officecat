@@ -34,8 +34,6 @@ MAX_SHARED_STRINGS = 5_000_000
 MAX_TOTAL_CELLS = 10_000_000
 MAX_ROW_ELEMENTS = 500_000
 MAX_SI_ELEMENTS = 100_000
-SST_AMPLIFICATION_THRESHOLD_CHARS = 16 * 1024 * 1024
-MAX_SST_EXPANSION_RATIO = 100.0
 MAX_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _BUILTIN_DATE_FMTS = {
@@ -896,16 +894,13 @@ def to_markdown(
                 len(sst_map.get(idx, "")) * count
                 for idx, count in sst_ref_counts.items()
             )
-            if sst_expanded_chars > MAX_OUTPUT_CHARS or (
-                sst_expanded_chars > SST_AMPLIFICATION_THRESHOLD_CHARS
-                and (sst_expanded_chars / pkg.archive_size)
-                > MAX_SST_EXPANSION_RATIO
-            ):
+            if sst_expanded_chars > MAX_OUTPUT_CHARS:
                 raise UnsafeArchiveError(
                     "Shared strings expansion exceeds safe limit."
                 )
 
             sections: list[str] = []
+            total_output_chars = 0
             for sdata in collected:
                 safe_name = sanitize_inline(sdata.name)
                 section_lines: list[str] = [f"## Sheet: {safe_name}", ""]
@@ -954,8 +949,15 @@ def to_markdown(
                     for c in range(min_col, col_end)
                 ]
 
-                section_lines.append("| " + " | ".join(header_cells) + " |")
-                section_lines.append("| " + " | ".join(["---"] * col_count) + " |")
+                header_line = "| " + " | ".join(header_cells) + " |"
+                sep_line = "| " + " | ".join(["---"] * col_count) + " |"
+                total_output_chars += len(header_line) + len(sep_line) + 2
+                if total_output_chars > MAX_OUTPUT_CHARS:
+                    raise UnsafeArchiveError(
+                        "Spreadsheet output exceeds safe size limit."
+                    )
+                section_lines.append(header_line)
+                section_lines.append(sep_line)
 
                 max_render_rows = max(MAX_TOTAL_CELLS // max(col_count, 1), 1)
                 rows_to_render = sdata.data_rows
@@ -968,7 +970,13 @@ def to_markdown(
                         _resolve_token(row_dict.get(c), sst_map)
                         for c in range(min_col, col_end)
                     ]
-                    section_lines.append("| " + " | ".join(cells) + " |")
+                    row_line = "| " + " | ".join(cells) + " |"
+                    total_output_chars += len(row_line) + 1
+                    if total_output_chars > MAX_OUTPUT_CHARS:
+                        raise UnsafeArchiveError(
+                            "Spreadsheet output exceeds safe size limit."
+                        )
+                    section_lines.append(row_line)
 
                 notices: list[str] = []
                 if sdata.total_rows > len(sdata.data_rows):

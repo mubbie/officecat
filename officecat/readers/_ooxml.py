@@ -17,10 +17,10 @@ OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # (e.g. 1M-row xlsx, 500-slide pptx, 2000-page docx) while blocking bombs.
 MAX_ZIP_ENTRIES = 25_000
 MAX_XML_PART_BYTES = 100 * 1024 * 1024  # 100 MiB for non-streaming XML parts
-MAX_STREAM_PART_BYTES = 512 * 1024 * 1024  # 512 MiB hard streaming cap
-MAX_TOTAL_XML_BYTES = 512 * 1024 * 1024  # 512 MiB total XML/rels budget
+MAX_STREAM_PART_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB hard streaming cap
+MAX_TOTAL_XML_BYTES = 512 * 1024 * 1024  # 512 MiB total non-streaming XML budget
 RATIO_THRESHOLD_BYTES = 10 * 1024 * 1024  # Apply ratio guard above 10 MiB
-MAX_COMPRESSION_RATIO = 100.0
+MAX_COMPRESSION_RATIO = 1000.0
 MAX_PROLOG_BYTES = 64 * 1024
 MAX_XML_DEPTH = 128
 
@@ -117,18 +117,183 @@ def _is_streamable_xml(lower_name: str) -> bool:
     )
 
 
+class _MismatchedZipMemberStream:
+    """Safe bounded reader for ZIP entries whose local/central filenames differ.
+
+    Some spreadsheet writers emit a slightly different filename in the local
+    file header than in the authoritative central directory. Python's
+    ``zipfile.ZipFile.open`` rejects those entries; this fallback streams the
+    payload directly from the central directory metadata while still enforcing
+    local header magic, encryption flags, non-overlapping bounds, bounded
+    decompression chunks, and CRC-32 verification.
+    """
+
+    _LOCAL_HEADER_FMT = "<4sHHHHHIIIHH"
+    _LOCAL_HEADER_SIZE = 30
+    _READ_CHUNK = 16_384
+
+    def __init__(
+        self,
+        path: Path,
+        info: zipfile.ZipInfo,
+        *,
+        end_offset: int,
+    ) -> None:
+        if info.flag_bits & 0x1:
+            raise EncryptedFileError("Encrypted ZIP entry")
+        if info.flag_bits & 0x20:
+            raise InvalidArchiveError("Unsupported compressed patched ZIP entry")
+        if info.flag_bits & 0x40:
+            raise EncryptedFileError("Encrypted ZIP entry (strong encryption)")
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise InvalidArchiveError(
+                f"Unsupported ZIP compression method: {info.compress_type}"
+            )
+        if info.compress_size < 0:
+            raise InvalidArchiveError("Invalid ZIP compressed size")
+
+        fp = path.open("rb")
+        try:
+            fp.seek(info.header_offset)
+            raw_hdr = fp.read(self._LOCAL_HEADER_SIZE)
+            if len(raw_hdr) != self._LOCAL_HEADER_SIZE:
+                raise InvalidArchiveError("Truncated ZIP local file header")
+            (
+                sig,
+                _ver,
+                local_flags,
+                _comp_method,
+                _mtime,
+                _mdate,
+                _crc,
+                _csz,
+                _usz,
+                fname_len,
+                extra_len,
+            ) = struct.unpack(self._LOCAL_HEADER_FMT, raw_hdr)
+            if sig != b"PK\x03\x04":
+                raise InvalidArchiveError("Bad magic number for ZIP local header")
+            if local_flags & 0x1:
+                raise EncryptedFileError("Encrypted ZIP entry")
+
+            data_offset = (
+                info.header_offset
+                + self._LOCAL_HEADER_SIZE
+                + fname_len
+                + extra_len
+            )
+            if data_offset + info.compress_size > end_offset:
+                raise InvalidArchiveError("Overlapped ZIP entries")
+            fp.seek(data_offset)
+        except Exception:
+            fp.close()
+            raise
+
+        self._fp = fp
+        self._info = info
+        self._remaining = info.compress_size
+        self._crc = 0
+        self._done = False
+        self._decomp = (
+            zlib.decompressobj(-zlib.MAX_WBITS)
+            if info.compress_type == zipfile.ZIP_DEFLATED
+            else None
+        )
+
+    def close(self) -> None:
+        self._fp.close()
+
+    def _finalize_crc(self) -> None:
+        if not self._done:
+            self._done = True
+            if (self._crc & 0xFFFFFFFF) != self._info.CRC:
+                raise zipfile.BadZipFile(
+                    f"Bad CRC-32 for file {self._info.filename!r}"
+                )
+
+    def read(self, size: int = -1) -> bytes:
+        if self._done:
+            return b""
+        limit = size if size and size > 0 else 65_536
+
+        if self._decomp is None:
+            if self._remaining <= 0:
+                self._finalize_crc()
+                return b""
+            to_read = min(limit, self._remaining)
+            data = self._fp.read(to_read)
+            if len(data) != to_read:
+                raise zipfile.BadZipFile("Truncated ZIP entry data")
+            self._remaining -= len(data)
+            self._crc = zlib.crc32(data, self._crc)
+            if self._remaining == 0:
+                self._finalize_crc()
+            return data
+
+        # Deflate streaming with bounded output size per call.
+        while True:
+            if self._decomp.unconsumed_tail:
+                out = self._decomp.decompress(self._decomp.unconsumed_tail, limit)
+                if out:
+                    self._crc = zlib.crc32(out, self._crc)
+                    return out
+                if self._decomp.eof:
+                    self._finalize_crc()
+                    return b""
+
+            if self._remaining > 0 and not self._decomp.eof:
+                to_read = min(self._READ_CHUNK, self._remaining)
+                raw = self._fp.read(to_read)
+                if len(raw) != to_read:
+                    raise zipfile.BadZipFile("Truncated ZIP entry data")
+                self._remaining -= len(raw)
+                out = self._decomp.decompress(raw, limit)
+                if out:
+                    self._crc = zlib.crc32(out, self._crc)
+                    return out
+                continue
+
+            tail = self._decomp.flush(limit)
+            if tail:
+                self._crc = zlib.crc32(tail, self._crc)
+                return tail
+            self._finalize_crc()
+            return b""
+
+
 class OoxmlPackage:
     """Validated read-only OOXML ZIP package with safe member access."""
 
-    def __init__(self, zf: zipfile.ZipFile, archive_size: int) -> None:
+    def __init__(
+        self,
+        zf: zipfile.ZipFile,
+        archive_size: int,
+        path: Path | None = None,
+    ) -> None:
         self.zf = zf
-        self._archive_size = max(archive_size, 1)
+        self.archive_size = max(archive_size, 1)
+        self._archive_size = self.archive_size
+        self._path = path
         self._by_exact: dict[str, zipfile.ZipInfo] = {}
         self._by_lower: dict[str, zipfile.ZipInfo] = {}
+        offsets: list[int] = []
+        self._offset_counts: dict[int, int] = {}
         for info in zf.infolist():
             norm = _normalize_zip_path(info.filename)
             self._by_exact[norm] = info
             self._by_lower[norm.lower()] = info
+            off = info.header_offset
+            offsets.append(off)
+            self._offset_counts[off] = self._offset_counts.get(off, 0) + 1
+        sorted_unique = sorted(set(offsets))
+        self._end_offsets: dict[int, int] = {}
+        for idx, off in enumerate(sorted_unique):
+            nxt = (
+                sorted_unique[idx + 1]
+                if idx + 1 < len(sorted_unique)
+                else self.archive_size
+            )
+            self._end_offsets[off] = min(nxt, self.archive_size)
 
     def __enter__(self) -> OoxmlPackage:
         return self
@@ -160,13 +325,30 @@ class OoxmlPackage:
             raise InvalidArchiveError(f"Missing XML part: {member_name}")
         if info.flag_bits & 0x1:
             raise EncryptedFileError("Encrypted ZIP entry")
+        raw: IO[bytes]
         try:
             raw = self.zf.open(info, "r")
         except RuntimeError as e:
             if "encrypted" in str(e).lower() or "password" in str(e).lower():
                 raise EncryptedFileError(str(e)) from e
             raise InvalidArchiveError(str(e)) from e
-        except (zipfile.BadZipFile, OSError, NotImplementedError, zlib.error) as e:
+        except zipfile.BadZipFile as e:
+            msg = str(e)
+            if (
+                self._path is not None
+                and "File name in directory" in msg
+                and "and header" in msg
+                and self._offset_counts.get(info.header_offset, 0) == 1
+            ):
+                end_off = self._end_offsets.get(
+                    info.header_offset, self.archive_size
+                )
+                raw = _MismatchedZipMemberStream(  # type: ignore[assignment]
+                    self._path, info, end_offset=end_off
+                )
+            else:
+                raise InvalidArchiveError(msg) from e
+        except (OSError, NotImplementedError, zlib.error) as e:
             raise InvalidArchiveError(str(e)) from e
         effective_comp = min(max(info.compress_size, 1), self._archive_size)
         return BoundedXmlStream(
@@ -466,8 +648,9 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
             )
 
         lower_names: set[str] = set()
-        total_xml_uncomp = 0
-        total_xml_comp = 0
+        total_nonstream_xml_uncomp = 0
+        total_all_xml_uncomp = 0
+        total_all_xml_comp = 0
 
         for info in infos:
             norm = _normalize_zip_path(info.filename)
@@ -480,10 +663,9 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
             if info.flag_bits & 0x1:
                 raise EncryptedFileError("ZIP entry is encrypted")
 
+            streamable = _is_streamable_xml(lower)
             max_part = (
-                MAX_STREAM_PART_BYTES
-                if _is_streamable_xml(lower)
-                else MAX_XML_PART_BYTES
+                MAX_STREAM_PART_BYTES if streamable else MAX_XML_PART_BYTES
             )
             if info.file_size > max_part:
                 raise UnsafeArchiveError(
@@ -497,17 +679,19 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
                 raise UnsafeArchiveError(
                     "Archive exceeds safe decompression ratio (possible zip bomb)."
                 )
-            total_xml_uncomp += info.file_size
-            total_xml_comp += eff_comp
+            if not streamable:
+                total_nonstream_xml_uncomp += info.file_size
+            total_all_xml_uncomp += info.file_size
+            total_all_xml_comp += eff_comp
 
-        if total_xml_uncomp > MAX_TOTAL_XML_BYTES:
+        if total_nonstream_xml_uncomp > MAX_TOTAL_XML_BYTES:
             raise UnsafeArchiveError(
                 "Archive total XML size exceeds safe decompression limit."
             )
-        eff_total_comp = min(max(total_xml_comp, 1), archive_size)
+        eff_total_comp = min(max(total_all_xml_comp, 1), archive_size)
         if (
-            total_xml_uncomp > RATIO_THRESHOLD_BYTES
-            and (total_xml_uncomp / eff_total_comp) > MAX_COMPRESSION_RATIO
+            total_all_xml_uncomp > RATIO_THRESHOLD_BYTES
+            and (total_all_xml_uncomp / eff_total_comp) > MAX_COMPRESSION_RATIO
         ):
             raise UnsafeArchiveError(
                 "Archive exceeds safe decompression ratio (possible zip bomb)."
@@ -520,4 +704,4 @@ def open_ooxml(path: Path, expected_ext: str) -> OoxmlPackage:
         zf.close()
         raise
 
-    return OoxmlPackage(zf, archive_size)
+    return OoxmlPackage(zf, archive_size, path)

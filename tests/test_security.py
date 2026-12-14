@@ -126,6 +126,135 @@ def test_bounded_stream_catches_lying_zip_header_ratio() -> None:
             pass
 
 
+def test_legitimate_high_ratio_blank_form_docx_allowed(tmp_path: Path) -> None:
+    # A ~160:1 blank-form docx (>10 MiB repetitive XML) must not trip the
+    # zip-bomb ratio guard while real ~1000:1 bombs remain rejected.
+    row_xml = (
+        "<w:tr>"
+        + "".join(
+            "<w:tc><w:tcPr><w:tcW w:w=\"1800\" w:type=\"dxa\"/></w:tcPr>"
+            "<w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"
+            for _ in range(5)
+        )
+        + "</w:tr>"
+    )
+    # ~13 MiB of repetitive empty table rows compresses ~150:1-250:1.
+    body_rows = row_xml * 24_000
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        "<w:p><w:r><w:t>Inspection log</w:t></w:r></w:p>"
+        "<w:tbl>"
+        "<w:tr><w:tc><w:p><w:r><w:t>Col1</w:t></w:r></w:p></w:tc></w:tr>"
+        + body_rows
+        + "</w:tbl></w:body></w:document>"
+    ).encode("utf-8")
+
+    p = tmp_path / "blank_form.docx"
+    with zipfile.ZipFile(FIXTURES / "sample.docx", "r") as zin, zipfile.ZipFile(
+        p, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "word/document.xml":
+                zout.writestr(item.filename, doc_xml)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    with zipfile.ZipFile(p, "r") as zf:
+        info = zf.getinfo("word/document.xml")
+        ratio = info.file_size / max(info.compress_size, 1)
+        assert info.file_size > 10 * 1024 * 1024
+        assert 100.0 < ratio < 1000.0
+
+    md = convert(p, head=5)
+    assert "Inspection log" in md
+
+
+def test_large_streamable_xlsx_allowed_while_nonstream_xml_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import officecat.readers._ooxml as ooxml
+
+    # Verify open_ooxml allows a 600 MiB streamable worksheet (3.5:1 ratio)
+    # while still rejecting a 150 MiB non-streamable XML part.
+    p = FIXTURES / "sample.xlsx"
+    orig_infolist = zipfile.ZipFile.infolist
+
+    def _fake_large_sheet(self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+        infos = orig_infolist(self)
+        for info in infos:
+            if info.filename == "xl/worksheets/sheet1.xml":
+                info.file_size = 607 * 1024 * 1024
+                info.compress_size = 172 * 1024 * 1024
+        return infos
+
+    orig_stat = Path.stat
+
+    def _fake_stat(self: Path, *args: object, **kwargs: object):
+        st = orig_stat(self, *args, **kwargs)
+        if self == p:
+            class _StatProxy:
+                st_size = 173 * 1024 * 1024
+            return _StatProxy()
+        return st
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", _fake_large_sheet)
+    monkeypatch.setattr(Path, "stat", _fake_stat)
+    with ooxml.open_ooxml(p, ".xlsx") as pkg:
+        assert pkg.has_member("xl/worksheets/sheet1.xml")
+
+    def _fake_large_styles(self: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+        infos = orig_infolist(self)
+        for info in infos:
+            if info.filename == "xl/styles.xml":
+                info.file_size = 150 * 1024 * 1024
+                info.compress_size = 50 * 1024 * 1024
+        return infos
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", _fake_large_styles)
+    with pytest.raises(UnsafeArchiveError, match="size limit"):
+        ooxml.open_ooxml(p, ".xlsx")
+
+
+def test_zip_local_header_filename_mismatch_tolerated_safely(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Real-world writers occasionally emit a local header filename that differs
+    # from the central directory entry.
+    src = FIXTURES / "sample.xlsx"
+    raw = bytearray(src.read_bytes())
+    target = b"xl/worksheets/sheet1.xml"
+    pos = raw.find(target)
+    assert pos != -1
+    # Mutate ONLY the first occurrence (the local file header), keeping the
+    # central directory filename intact.
+    mutated = b"xl/worksheets/sheetX.xml"
+    raw[pos : pos + len(target)] = mutated
+    p = tmp_path / "mismatch.xlsx"
+    p.write_bytes(bytes(raw))
+
+    # Sanity check: standard zipfile.open rejects this file.
+    with zipfile.ZipFile(p, "r") as zf:
+        with pytest.raises(zipfile.BadZipFile, match="File name in directory"):
+            zf.open("xl/worksheets/sheet1.xml")
+
+    md = convert(p, sheet="1")
+    assert "## Sheet: Sales" in md
+
+    # Corrupting a payload byte inside the mismatched entry must still fail
+    # CRC-32 verification cleanly with exit 3.
+    bad_raw = bytearray(raw)
+    # Flip a byte inside the deflated payload right after the local header.
+    bad_raw[pos + len(target) + 5] ^= 0xFF
+    p_bad = tmp_path / "mismatch_bad_crc.xlsx"
+    p_bad.write_bytes(bytes(bad_raw))
+    with pytest.raises(SystemExit) as exc:
+        convert(p_bad, sheet="1")
+    assert exc.value.code == 3
+    assert "corrupt" in capsys.readouterr().err.lower()
+
+
 def test_zip_entry_count_bomb_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

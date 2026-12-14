@@ -18,6 +18,47 @@ from officecat.readers._sanitize import escape_cell, sanitize_inline, sanitize_p
 
 MAX_TABLE_NESTING = 16
 MAX_TABLE_COLS = 500
+MAX_TEXTBOX_NESTING = 16
+
+# Markup Compatibility prefixes whose DrawingML/WordprocessingML content we read.
+_UNDERSTOOD_MC_PREFIXES = frozenset(
+    {
+        "wps",
+        "wpg",
+        "wpc",
+        "wp",
+        "wp14",
+        "w",
+        "w14",
+        "w15",
+        "w16",
+        "v",
+        "a",
+        "r",
+        "m",
+        "mc",
+    }
+)
+
+_SKIP_INLINE_TAGS = frozenset(
+    {
+        "pPr",
+        "rPr",
+        "del",
+        "delText",
+        "moveFrom",
+        "instrText",
+        "delInstrText",
+        "fldData",
+        "proofErr",
+        "sdtPr",
+        "sectPr",
+        "tblPr",
+        "tblGrid",
+        "trPr",
+        "tcPr",
+    }
+)
 
 
 def _classify_style(style_name: str | None) -> str | None:
@@ -90,18 +131,56 @@ def _extract_paragraph_style_id(p_elem: ET.Element) -> str | None:
     return None
 
 
-def _extract_paragraph_text(p_elem: ET.Element) -> str:
-    """Extract visible text from a <w:p> element iteratively."""
+def _select_alternate_content(ac_elem: ET.Element) -> ET.Element | None:
+    """Pick the first understood <mc:Choice>, or fall back to <mc:Fallback>."""
+    fallback: ET.Element | None = None
+    for child in ac_elem:
+        ctag = local_tag(child.tag)
+        if ctag == "Choice":
+            requires = (child.get("Requires") or "").strip()
+            if requires and all(
+                tok in _UNDERSTOOD_MC_PREFIXES for tok in requires.split()
+            ):
+                return child
+        elif ctag == "Fallback" and fallback is None:
+            fallback = child
+    return fallback
+
+
+def _extract_paragraph_and_textboxes(
+    p_elem: ET.Element,
+    styles: dict[str, str],
+    *,
+    table_depth: int = 0,
+    txbx_depth: int = 0,
+    inline_textboxes: bool = False,
+) -> tuple[str, list[str]]:
+    """Extract visible text from a <w:p> and collect embedded text-box blocks."""
     parts: list[str] = []
+    extra_blocks: list[str] = []
     # Explicit stack avoids Python recursion on adversarial XML.
     stack: list[ET.Element] = list(reversed(list(p_elem)))
     while stack:
         node = stack.pop()
         tag = local_tag(node.tag)
-        if tag in ("pPr", "rPr", "del", "instrText", "fldSimple", "proofErr"):
-            if tag == "fldSimple":
-                # Keep visible runs inside simple fields.
-                stack.extend(reversed(list(node)))
+        if tag in _SKIP_INLINE_TAGS:
+            continue
+        if tag == "AlternateContent":
+            chosen = _select_alternate_content(node)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+            continue
+        if tag == "txbxContent":
+            if txbx_depth < MAX_TEXTBOX_NESTING:
+                extra_blocks.extend(
+                    _extract_txbx_blocks(
+                        node,
+                        styles,
+                        table_depth=table_depth,
+                        txbx_depth=txbx_depth + 1,
+                        inline_textboxes=inline_textboxes,
+                    )
+                )
             continue
         if tag == "t":
             if node.text:
@@ -116,23 +195,148 @@ def _extract_paragraph_text(p_elem: ET.Element) -> str:
             children = list(node)
             if children:
                 stack.extend(reversed(children))
-    return "".join(parts)
+    return "".join(parts), extra_blocks
 
 
-def _extract_cell_text(tc_elem: ET.Element) -> str:
+def _format_paragraph_blocks(
+    p_elem: ET.Element,
+    styles: dict[str, str],
+    *,
+    table_depth: int = 0,
+    txbx_depth: int = 0,
+) -> list[str]:
+    """Format a <w:p> and any anchored text boxes as separate markdown blocks."""
+    raw_text, extra_blocks = _extract_paragraph_and_textboxes(
+        p_elem,
+        styles,
+        table_depth=table_depth,
+        txbx_depth=txbx_depth,
+    )
+    style_id = _extract_paragraph_style_id(p_elem)
+    style_name = styles.get(style_id, style_id) if style_id is not None else None
+    prefix = _classify_style(style_name)
+    if prefix and prefix.startswith("#"):
+        text = sanitize_inline(raw_text).strip()
+    else:
+        text = sanitize_prose(raw_text).strip()
+
+    out: list[str] = []
+    if text:
+        out.append(f"{prefix}{text}" if prefix else text)
+    out.extend(extra_blocks)
+    return out
+
+
+def _extract_txbx_blocks(
+    txbx_elem: ET.Element,
+    styles: dict[str, str],
+    *,
+    table_depth: int,
+    txbx_depth: int,
+    inline_textboxes: bool = False,
+) -> list[str]:
+    """Extract paragraph/table blocks from a <w:txbxContent> container."""
+    blocks: list[str] = []
+    stack: list[ET.Element] = list(reversed(list(txbx_elem)))
+    while stack:
+        node = stack.pop()
+        tag = local_tag(node.tag)
+        if tag in _SKIP_INLINE_TAGS:
+            continue
+        if tag == "AlternateContent":
+            chosen = _select_alternate_content(node)
+            if chosen is not None:
+                stack.extend(reversed(list(chosen)))
+            continue
+        if tag == "p":
+            if inline_textboxes:
+                raw_text, sub_blocks = _extract_paragraph_and_textboxes(
+                    node,
+                    styles,
+                    table_depth=table_depth,
+                    txbx_depth=txbx_depth,
+                    inline_textboxes=True,
+                )
+                txt = raw_text.strip()
+                if txt:
+                    blocks.append(txt)
+                blocks.extend(sub_blocks)
+            else:
+                blocks.extend(
+                    _format_paragraph_blocks(
+                        node,
+                        styles,
+                        table_depth=table_depth,
+                        txbx_depth=txbx_depth,
+                    )
+                )
+        elif tag == "tbl":
+            next_depth = table_depth + 1
+            if next_depth > MAX_TABLE_NESTING:
+                raise UnsafeArchiveError(
+                    "Table nesting depth exceeds safe limit."
+                )
+            if inline_textboxes:
+                txt = _extract_cell_text(node, base_table_depth=next_depth).strip()
+                if txt:
+                    blocks.append(txt)
+            else:
+                md_table = _table_element_to_markdown(
+                    node, base_table_depth=next_depth
+                )
+                if md_table:
+                    blocks.append(md_table)
+        elif tag in ("sdt", "sdtContent", "ins", "moveTo"):
+            children = list(node)
+            if children:
+                stack.extend(reversed(children))
+    return blocks
+
+
+def _extract_paragraph_text(p_elem: ET.Element) -> str:
+    """Extract visible text from a <w:p> element iteratively."""
+    raw_text, extra_blocks = _extract_paragraph_and_textboxes(
+        p_elem, {}, inline_textboxes=True
+    )
+    if not extra_blocks:
+        return raw_text
+    parts = [raw_text.strip()] if raw_text.strip() else []
+    parts.extend(b.strip() for b in extra_blocks if b.strip())
+    return "\n".join(parts)
+
+
+def _extract_cell_text(tc_elem: ET.Element, *, base_table_depth: int = 0) -> str:
     """Extract text from a <w:tc> element iteratively, including nested tables."""
     segments: list[str] = []
     # Stack entries are (element, table_nesting_depth).
     stack: list[tuple[ET.Element, int]] = [
-        (child, 0) for child in reversed(list(tc_elem))
+        (child, base_table_depth) for child in reversed(list(tc_elem))
     ]
     while stack:
         node, tbl_depth = stack.pop()
         tag = local_tag(node.tag)
+        if tag in _SKIP_INLINE_TAGS:
+            continue
+        if tag == "AlternateContent":
+            chosen = _select_alternate_content(node)
+            if chosen is not None:
+                for child in reversed(list(chosen)):
+                    stack.append((child, tbl_depth))
+            continue
         if tag == "p":
-            txt = _extract_paragraph_text(node).strip()
+            raw_text, extra_blocks = _extract_paragraph_and_textboxes(
+                node,
+                {},
+                table_depth=tbl_depth,
+                inline_textboxes=True,
+            )
+            txt = raw_text.strip()
             if txt:
                 segments.append(txt)
+            for extra in extra_blocks:
+                cleaned = extra.strip()
+                if cleaned:
+                    segments.append(cleaned)
         elif tag == "tbl":
             next_depth = tbl_depth + 1
             if next_depth > MAX_TABLE_NESTING:
@@ -141,14 +345,17 @@ def _extract_cell_text(tc_elem: ET.Element) -> str:
                 )
             for child in reversed(list(node)):
                 stack.append((child, next_depth))
-        elif tag in ("tr", "tc", "sdt", "sdtContent"):
+        elif tag in ("tr", "tc", "sdt", "sdtContent", "ins", "moveTo"):
             for child in reversed(list(node)):
                 stack.append((child, tbl_depth))
     return " ".join(segments)
 
 
 def _table_element_to_markdown(
-    tbl_elem: ET.Element, *, max_lines: int | None = None
+    tbl_elem: ET.Element,
+    *,
+    max_lines: int | None = None,
+    base_table_depth: int = 1,
 ) -> str:
     """Convert a <w:tbl> element to a markdown pipe table."""
     rows: list[list[str]] = []
@@ -166,7 +373,13 @@ def _table_element_to_markdown(
             if len(row_text) >= MAX_TABLE_COLS:
                 truncated_cols = True
                 break
-            row_text.append(escape_cell(_extract_cell_text(cell_node)))
+            row_text.append(
+                escape_cell(
+                    _extract_cell_text(
+                        cell_node, base_table_depth=base_table_depth
+                    )
+                )
+            )
         if row_text:
             rows.append(row_text)
         if max_rows is not None and len(rows) >= max_rows:
@@ -293,30 +506,19 @@ def to_markdown(path: Path, *, head: int | None = None, **_kwargs) -> str:
                     and container_depths
                     and depth == container_depths[-1] + 1
                 ):
-                    raw_text = _extract_paragraph_text(elem)
-                    style_id = _extract_paragraph_style_id(elem)
+                    para_blocks = _format_paragraph_blocks(elem, styles)
                     elem.clear()
 
-                    style_name = (
-                        styles.get(style_id, style_id)
-                        if style_id is not None
-                        else None
-                    )
-                    prefix = _classify_style(style_name)
-                    if prefix and prefix.startswith("#"):
-                        text = sanitize_inline(raw_text).strip()
-                    else:
-                        text = sanitize_prose(raw_text).strip()
-
-                    if not text:
-                        continue
-
-                    block = f"{prefix}{text}" if prefix else text
-                    if blocks:
-                        line_count += 1
-                    blocks.append(block)
-                    line_count += block.count("\n") + 1
-                    if head is not None and line_count >= head:
+                    hit_head = False
+                    for block in para_blocks:
+                        if blocks:
+                            line_count += 1
+                        blocks.append(block)
+                        line_count += block.count("\n") + 1
+                        if head is not None and line_count >= head:
+                            hit_head = True
+                            break
+                    if hit_head:
                         break
                     continue
 

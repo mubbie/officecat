@@ -350,6 +350,79 @@ def test_docx_nested_table_and_head_truncation(tmp_path: Path) -> None:
     assert "| Row1 | InA InB In1 In2 |" in md
 
 
+def test_docx_textboxes_alternate_content_and_move_from(tmp_path: Path) -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document'
+        ' xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        ' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        ' xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"'
+        ' xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
+        ' xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"'
+        ' xmlns:v="urn:schemas-microsoft-com:vml">'
+        "<w:body>"
+        # Paragraph with an anchored mc:AlternateContent text box (Choice + Fallback)
+        "<w:p>"
+        "<w:r><w:t>Before box.</w:t></w:r>"
+        "<w:r><mc:AlternateContent>"
+        '<mc:Choice Requires="wps">'
+        "<w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx>"
+        "<w:txbxContent>"
+        "<w:p><w:r><w:t>Box line 1</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Box line 2</w:t></w:r></w:p>"
+        "</w:txbxContent>"
+        "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        "<w:pict><v:shape><v:textbox><w:txbxContent>"
+        "<w:p><w:r><w:t>Box line 1</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>Box line 2</w:t></w:r></w:p>"
+        "</w:txbxContent></v:textbox></v:shape></w:pict>"
+        "</mc:Fallback>"
+        "</mc:AlternateContent></w:r>"
+        "<w:r><w:t> After box.</w:t></w:r>"
+        "</w:p>"
+        # Unknown Choice prefix should fall back to mc:Fallback once
+        "<w:p><w:r><mc:AlternateContent>"
+        '<mc:Choice Requires="futureExt">'
+        "<w:r><w:t>Future only</w:t></w:r>"
+        "</mc:Choice>"
+        "<mc:Fallback>"
+        "<w:r><w:t>Fallback text</w:t></w:r>"
+        "</mc:Fallback>"
+        "</mc:AlternateContent></w:r></w:p>"
+        # Tracked move: w:moveFrom must be skipped while w:moveTo is kept
+        "<w:p>"
+        "<w:moveFrom><w:r><w:t>MOVED_TEXT</w:t></w:r></w:moveFrom>"
+        "<w:r><w:t> kept </w:t></w:r>"
+        "<w:moveTo><w:r><w:t>MOVED_TEXT</w:t></w:r></w:moveTo>"
+        "</w:p>"
+        "</w:body></w:document>"
+    ).encode("utf-8")
+
+    p = tmp_path / "textboxes_and_moves.docx"
+    with zipfile.ZipFile(FIXTURES / "sample.docx", "r") as zin, zipfile.ZipFile(
+        p, "w"
+    ) as zout:
+        for item in zin.infolist():
+            if item.filename == "word/document.xml":
+                zout.writestr(item.filename, xml)
+            else:
+                zout.writestr(item, zin.read(item.filename))
+
+    md = convert(p)
+    blocks = md.split("\n\n")
+    assert blocks == [
+        "Before box. After box.",
+        "Box line 1",
+        "Box line 2",
+        "Fallback text",
+        "kept MOVED_TEXT",
+    ]
+    assert md.count("Box line 1") == 1
+    assert md.count("MOVED_TEXT") == 1
+
+
 @pytest.mark.parametrize("ext", [".xlsx", ".docx", ".pptx"])
 def test_corrupt_and_invalid_ooxml_zip_exit_3(
     tmp_path: Path, ext: str, capsys: pytest.CaptureFixture[str]
